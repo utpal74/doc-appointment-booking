@@ -6,8 +6,17 @@ const { dispatchSms, getTemplates } = require('../services/NotificationService')
 const logger = require('../helpers/logger');
 
 async function retryFailedSms() {
+  const maxAttempts = parseInt(process.env.SMS_MAX_RETRY_ATTEMPTS) || 4;
+  const pendingTimeoutMinutes = parseInt(process.env.SMS_PENDING_TIMEOUT_MINUTES) || 10;
+  const pendingCutoff = new Date(Date.now() - pendingTimeoutMinutes * 60 * 1000);
+
   const failed = await prisma.smsLog.findMany({
-    where: { status: 'FAILED', attemptCount: { lt: 3 } },
+    where: {
+      OR: [
+        { status: 'FAILED', attemptCount: { lt: maxAttempts } },
+        { status: 'PENDING', createdAt: { lt: pendingCutoff } },
+      ],
+    },
     include: {
       appointment: { include: { doctor: { include: { department: true } } } },
     },
@@ -50,4 +59,4 @@ function startRetryJob() {
   logger.info('SMS retry job scheduled (every 5 minutes)');
 }
 
-module.exports = { startRetryJob };
+module.exports = { startRetryJob, retryFailedSms };

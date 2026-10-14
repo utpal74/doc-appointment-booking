@@ -36,6 +36,7 @@ export function AppointmentCard({ appt, onRefresh }) {
 
 export default function AppointmentList({ onSelect }) {
   const [query, setQuery] = useState('');
+  const [includeHistory, setIncludeHistory] = useState(false);
   const [results, setResults] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -53,7 +54,9 @@ export default function AppointmentList({ onSelect }) {
         const res = await api.get(`/appointments/${query.trim()}`);
         data = [res.data];
       } else {
-        const res = await api.get('/appointments', { params: { phone: query.trim() } });
+        const params = { phone: query.trim() };
+        if (includeHistory) params.includeHistory = 'true';
+        const res = await api.get('/appointments', { params });
         data = res.data;
       }
       setResults(data);
@@ -83,6 +86,16 @@ export default function AppointmentList({ onSelect }) {
           {loading ? '…' : 'Search'}
         </button>
       </form>
+
+      <label className="flex items-center gap-2 text-sm text-gray-600 cursor-pointer select-none">
+        <input
+          type="checkbox"
+          checked={includeHistory}
+          onChange={(e) => setIncludeHistory(e.target.checked)}
+          className="rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+        />
+        Show history (includes cancelled and rescheduled appointments)
+      </label>
 
       {error && <p className="text-sm text-red-600">{error}</p>}
 

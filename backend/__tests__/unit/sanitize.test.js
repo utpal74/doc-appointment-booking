@@ -1,4 +1,4 @@
-const { sanitize, maskPhone } = require('../../src/helpers/sanitize');
+const { sanitize, maskPhone, redactUrlPhone } = require('../../src/helpers/sanitize');
 
 describe('sanitize helpers', () => {
   describe('maskPhone()', () => {
@@ -67,6 +67,37 @@ describe('sanitize helpers', () => {
     test('passes through primitives unchanged', () => {
       expect(sanitize('hello')).toBe('hello');
       expect(sanitize(42)).toBe(42);
+    });
+  });
+
+  describe('redactUrlPhone()', () => {
+    test('replaces phone value with REDACTED', () => {
+      expect(redactUrlPhone('/api/appointments?phone=9876543210'))
+        .toBe('/api/appointments?phone=REDACTED');
+    });
+
+    test('preserves other query params when redacting phone', () => {
+      expect(redactUrlPhone('/api/appointments?phone=9876543210&foo=bar'))
+        .toBe('/api/appointments?phone=REDACTED&foo=bar');
+    });
+
+    test('preserves other query params that appear before phone', () => {
+      expect(redactUrlPhone('/api/appointments?foo=bar&phone=9876543210'))
+        .toBe('/api/appointments?foo=bar&phone=REDACTED');
+    });
+
+    test('returns URL unchanged when no phone param is present', () => {
+      expect(redactUrlPhone('/api/appointments?doctorId=abc&date=2027-07-05'))
+        .toBe('/api/appointments?doctorId=abc&date=2027-07-05');
+    });
+
+    test('returns URL unchanged when URL has no query string', () => {
+      expect(redactUrlPhone('/api/appointments')).toBe('/api/appointments');
+    });
+
+    test('handles case-insensitive phone param name', () => {
+      const result = redactUrlPhone('/api/appointments?Phone=9876543210');
+      expect(result).toBe('/api/appointments?Phone=REDACTED');
     });
   });
 });

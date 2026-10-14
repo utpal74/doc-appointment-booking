@@ -1,8 +1,8 @@
 # Doctor Appointment Booking — Architecture
 
-**Version:** 1.0
+**Version:** 1.1
 **Date:** 2026-10-14
-**Status:** Draft
+**Status:** Approved (post-design-review)
 
 ---
 
@@ -172,10 +172,10 @@ A modular monolith was chosen over microservices because the load profile (500 a
 - **Depends on:** Prisma Client (SmsLog, SmsTemplate tables), crypto helpers, Twilio SDK, environment variables
 
 ### SMS Retry Job (`smsRetryJob`)
-- **Responsibility:** Runs every 5 minutes via `node-cron`. Queries up to 20 SmsLog entries with `status = FAILED` and `attemptCount < 3`. Retries each via `dispatchSms`. Increments `attemptCount` on each attempt; marks `SENT` or `FAILED` accordingly. Ensures minimum 3 retries as required by NFR-11.
+- **Responsibility:** Runs every 5 minutes via `node-cron`. Queries up to 20 SmsLog entries that need retry: (a) `status = FAILED` and `attemptCount < SMS_MAX_RETRY_ATTEMPTS` (default 4), or (b) `status = PENDING` and `createdAt < NOW() - SMS_PENDING_TIMEOUT_MINUTES` (default 10 min — recovers entries orphaned by a process crash before `dispatchSms` could update the log). Retries each via `dispatchSms`. Increments `attemptCount` on each attempt; marks `SENT` or `FAILED` accordingly. With `SMS_MAX_RETRY_ATTEMPTS = 4`, the initial dispatch (attemptCount 0→1) plus up to 3 retries (attemptCount 1→2, 2→3, 3→4) satisfies the "at least 3 retries" mandate of NFR-11.
 - **Technology:** node-cron, Prisma, NotificationService.dispatchSms
 - **Exposes:** `startRetryJob` (called at server startup)
-- **Depends on:** Prisma Client, NotificationService, crypto helpers
+- **Depends on:** Prisma Client, NotificationService, crypto helpers, `SMS_MAX_RETRY_ATTEMPTS` and `SMS_PENDING_TIMEOUT_MINUTES` environment variables
 
 ### Crypto Helper (`helpers/crypto.js`)
 - **Responsibility:** AES-256-GCM encryption and decryption of phone numbers; HMAC-SHA-256 hashing for phone lookup. Keys loaded from environment variables at call time — never from source code.
@@ -234,14 +234,19 @@ Receptionist → POST /api/appointments { patientName, patientPhone, doctorId,
 
 ### 5.3 Lookup by Phone (FR-05, A-08)
 ```
-Receptionist → GET /api/appointments?phone=9876543210
+Receptionist → GET /api/appointments?phone=9876543210[&includeHistory=true]
   → authenticate middleware
-  → AppointmentService.findByPhone
+  → AppointmentService.findByPhone(phone, { includeHistory })
       → hashPhone("9876543210")  — HMAC-SHA-256
-      → prisma.appointment.findMany { patientPhoneHash: hash, status: CONFIRMED }
+      → if includeHistory=false (default):
+            prisma.appointment.findMany { patientPhoneHash: hash, status: CONFIRMED }
+        if includeHistory=true:
+            prisma.appointment.findMany { patientPhoneHash: hash }  — all statuses
   → appointments.map(toPublic)  — phone ciphertext never returned
-  → 200 [ { appointmentId, patientName, doctor, ... }, ... ]
+  → 200 [ { appointmentId, patientName, doctor, status, ... }, ... ]
 ```
+
+> **Note (GAP-02 resolution):** The default (`includeHistory=false`) returns only CONFIRMED appointments as a UX optimisation for the most common receptionist workflow. To satisfy the full scope of FR-05 — "all appointments associated with a patient's mobile number" including CANCELLED and RESCHEDULED records — callers must pass `includeHistory=true`. The frontend AppointmentsPage must expose this option so the complete requirement is accessible to the receptionist.
 
 ### 5.4 Cancel an Appointment (FR-06, FR-08)
 ```
@@ -274,13 +279,20 @@ Receptionist → PATCH /api/appointments/:id/reschedule { appointmentDate, slotT
 ### 5.6 SMS Retry (NFR-11, FR-08)
 ```
 node-cron (every 5 min) → smsRetryJob.retryFailedSms()
-  → prisma.smsLog.findMany { status: FAILED, attemptCount < 3 } (limit 20)
-  → for each failed log:
+  → prisma.smsLog.findMany (limit 20) where:
+      (status: FAILED AND attemptCount < SMS_MAX_RETRY_ATTEMPTS [default 4])
+      OR
+      (status: PENDING AND createdAt < NOW() - SMS_PENDING_TIMEOUT_MINUTES [default 10])
+  → for each eligible log:
       → getTemplates() → interpolate(template, vars)
       → decryptPhone(appt.patientPhone)
       → dispatchSms(phone, body, logId)
           → Twilio SDK → smsLog.update { SENT/FAILED, attemptCount++ }
 ```
+
+> **Retry arithmetic (RISK-02 resolution):** `dispatchSms` starts `attemptCount` at 0 and increments it on every call. After the initial failure `attemptCount = 1`. With `SMS_MAX_RETRY_ATTEMPTS = 4`, the job retries at `attemptCount` = 1, 2, and 3 — three retries — satisfying NFR-11's "at least 3 retries" requirement.
+
+> **Orphan recovery (RISK-03 resolution):** PENDING entries older than `SMS_PENDING_TIMEOUT_MINUTES` represent logs where the process crashed between SmsLog creation and `dispatchSms` completion. Including them ensures no SMS is silently lost after a crash.
 
 ---
 
@@ -290,7 +302,7 @@ node-cron (every 5 min) → smsRetryJob.retryFailedSms()
 |---|---|---|
 | **Department** | `id` (UUID PK), `name` (unique string) | Seeded at startup; DB-driven so no code change needed to add/rename (FR-02, NFR-12) |
 | **Doctor** | `id` (UUID PK), `name`, `departmentId` (FK → Department) | Indexed on `departmentId`; seeded at startup (FR-02, NFR-12) |
-| **Appointment** | `id` (UUID PK), `patientName`, `patientPhone` (AES-256-GCM ciphertext), `patientPhoneHash` (HMAC-SHA-256), `doctorId` (FK → Doctor), `appointmentDate` (Date), `slotTime` (HH:MM, 5-char), `status` (CONFIRMED/CANCELLED/RESCHEDULED), `previousAppointmentId` (self-FK, nullable), `createdAt`, `updatedAt` | Phone stored encrypted; hash enables O(1) lookup (A-08); self-FK tracks reschedule chain (A-10); indexes: `(patientPhoneHash)`, `(doctorId, appointmentDate)` |
+| **Appointment** | `id` (UUID PK), `patientName`, `patientPhone` (AES-256-GCM ciphertext), `patientPhoneHash` (HMAC-SHA-256), `doctorId` (FK → Doctor), `appointmentDate` (Date), `slotTime` (HH:MM, 5-char), `status` (CONFIRMED / CANCELLED / RESCHEDULED†), `previousAppointmentId` (self-FK, nullable), `createdAt`, `updatedAt` | Phone stored encrypted; hash enables O(1) lookup (A-08); self-FK tracks reschedule chain (A-10); indexes: `(patientPhoneHash)`, `(doctorId, appointmentDate)`; **partial unique index on `(doctorId, appointmentDate, slotTime) WHERE status = 'CONFIRMED'`** — defense-in-depth DB-level guarantee against double-booking independent of application transaction logic (GAP-01, NFR-06). †RESCHEDULED is an architectural extension: when an appointment is superseded by a reschedule the original record transitions to RESCHEDULED rather than CANCELLED (as FR-07 text states) to preserve a semantic distinction in the audit trail — see RISK-01 in the design review; product-owner acceptance required. |
 | **SmsLog** | `id` (UUID PK), `appointmentId` (FK → Appointment), `messageType` (BOOKING/CANCELLATION/RESCHEDULING), `status` (PENDING/SENT/FAILED), `attemptCount` (int), `twilioMessageSid` (nullable), `createdAt`, `updatedAt` | Index on `(status, attemptCount)` for retry queries; persists failure state visible to receptionist (NFR-11) |
 | **SmsTemplate** | `id` (UUID PK), `messageType` (unique: BOOKING/CANCELLATION/RESCHEDULING), `templateBody` (string with `{patientName}` etc. placeholders), `updatedAt` | DB-driven template storage; editable without redeployment (FR-08, NFR-12); 5-minute in-memory cache in NotificationService |
 
@@ -317,7 +329,7 @@ Phone numbers are never returned in any API response.
 | GET | `/api/doctors` | Session | List doctors; optional `?departmentId=<uuid>` filter |
 | GET | `/api/slots` | Session | Available slots for a doctor on a date. Query: `doctorId`, `date` (YYYY-MM-DD). Returns `{ date, doctorId, availableSlots: string[] }` |
 | POST | `/api/appointments` | Session | Book appointment. Body: `{ patientName, patientPhone, doctorId, appointmentDate, slotTime }`. Returns `201` with appointment details + `smsStatus` |
-| GET | `/api/appointments` | Session | Lookup by phone. Query: `phone` (10-digit), optional `includeHistory=true`. Returns array of appointment objects |
+| GET | `/api/appointments` | Session | Lookup by phone. Query: `phone` (10-digit, required), optional `includeHistory=true` (default false). Without `includeHistory`, returns only CONFIRMED appointments; with `includeHistory=true` returns all statuses (CONFIRMED, CANCELLED, RESCHEDULED). The `includeHistory` option must be surfaced in the UI to fully satisfy FR-05. Returns array of appointment objects |
 | GET | `/api/appointments/:id` | Session | Lookup by appointment UUID. Returns single appointment object |
 | PATCH | `/api/appointments/:id/cancel` | Session | Cancel a CONFIRMED appointment. Returns updated appointment + `smsStatus` |
 | PATCH | `/api/appointments/:id/reschedule` | Session | Reschedule to new date/slot. Body: `{ appointmentDate, slotTime }`. Returns `201` new appointment + `smsStatus` |
@@ -352,7 +364,8 @@ Phone numbers are never returned in any API response.
 ### Authentication
 - Receptionist credentials (username + bcrypt hash) stored in environment variables (`RECEPTIONIST_USERNAME`, `RECEPTIONIST_PASSWORD_HASH`).
 - Session established via `express-session` on successful login. Session stored server-side (in-process memory for development; should be replaced with Redis-backed session store in production for multi-instance deployments).
-- Session cookie flags: `httpOnly: true`, `secure: true` (production), `sameSite: 'strict'`, `maxAge: 8 hours`.
+- Session cookie flags: `httpOnly: true`, `secure: true` (production), `sameSite: 'strict'`, `maxAge: SESSION_INACTIVITY_TIMEOUT` (default 8 hours), **`rolling: true`**.
+- `rolling: true` resets the cookie `maxAge` on every authenticated request so the session expires only after a period of inactivity equal to `SESSION_INACTIVITY_TIMEOUT` — satisfying FR-01's "configurable period of inactivity" requirement. (RISK-05 fix.)
 - Login rate-limited to 10 attempts per 15 minutes per IP (express-rate-limit).
 - Global API rate limit: 500 requests per 15 minutes.
 
@@ -381,12 +394,24 @@ Phone numbers are never returned in any API response.
 
 ### Logging and Data Minimisation (NFR-08, NFR-09)
 - Pino logger is used throughout. Patient phone numbers (plaintext or ciphertext) are never passed to logger calls.
-- The `sanitize` helper is available to strip sensitive fields before logging.
+- The `sanitize` helper recursively masks values in objects whose key contains "phone" or "mobile" — applied to parsed query objects before logging.
+- **URL-level phone redaction (RISK-04 fix):** The Pino request serializer logs `req.url` as a raw string. For `GET /api/appointments?phone=…` requests, the `sanitize` helper does not cover the `url` string field (the key "url" does not match "phone"). A `redactUrlPhone(url)` helper must be applied in the request serializer to replace the value of any `phone=` query segment in the URL string with `phone=REDACTED` before the URL string reaches the log sink. This ensures NFR-08 is satisfied both in the parsed query object and in the URL string.
 - API error responses never include phone numbers (error shapes return `code`, `message`, `field` only).
 - Only the rendered SMS body and the patient phone number are transmitted to Twilio; no other patient or appointment fields are included (NFR-09).
 
-### DPDP Act Compliance Gap (NFR-10, A-07)
-- No data retention window is currently enforced. Appointment records are retained indefinitely. A formal retention and purge policy must be defined and implemented before production go-live to satisfy the storage limitation principle of India's DPDP Act 2023.
+### DPDP Act Compliance Gap (NFR-10, A-07) — Expanded per GAP-03
+
+The following obligations under India's Digital Personal Data Protection Act 2023 are open items. Each must be resolved before production go-live; none should be designed away during v1 implementation.
+
+| # | Obligation | Status | Owner |
+|---|---|---|---|
+| C-01 | **Storage limitation** — no data-retention window enforced; appointment records retained indefinitely | Open — retention and purge policy TBD | Legal / BA |
+| C-02 | **Individual rights** — data principals (patients) have the right to access, correct, and request erasure of their personal data; no mechanism exists yet | Deferred post-v1 | Product / Legal |
+| C-03 | **Data breach notification** — data fiduciary must notify the Data Protection Board and affected individuals on breach; no breach-response procedure defined | Deferred post-v1 | Security / Legal |
+| C-04 | **Purpose limitation** — patient data collected for appointment booking must not be used for other purposes; currently unaudited | Deferred post-v1 | Legal |
+| C-05 | **Grievance redressal** — a mechanism for individuals to raise data-handling complaints must be available | Deferred post-v1 | Product / Legal |
+
+> **Implementation note:** Do not hard-delete appointment or SmsLog records in v1. Soft deletion or status-based archival preserves the ability to implement C-02 (right of access) and future audit requirements.
 
 ---
 
@@ -418,6 +443,7 @@ docker-compose.yml
 |---|---|
 | `DATABASE_URL` | PostgreSQL connection string |
 | `SESSION_SECRET` | express-session signing key (≥ 32 random bytes) |
+| `SESSION_INACTIVITY_TIMEOUT` | Session inactivity window in milliseconds (default `28800000` = 8 hours); used as `maxAge` with `rolling: true` (RISK-05) |
 | `RECEPTIONIST_USERNAME` | Login username |
 | `RECEPTIONIST_PASSWORD_HASH` | bcrypt hash of receptionist password |
 | `PHONE_ENCRYPTION_KEY` | 64-char hex AES-256 key |
@@ -426,9 +452,16 @@ docker-compose.yml
 | `TWILIO_AUTH_TOKEN` | Twilio auth token |
 | `TWILIO_PHONE_NUMBER` | Source phone number for SMS |
 | `ALLOWED_ORIGIN` | CORS-allowed frontend origin |
+| `SMS_MAX_RETRY_ATTEMPTS` | Maximum total SMS dispatch attempts (default `4` = 1 initial + 3 retries; satisfies NFR-11) (RISK-02) |
+| `SMS_PENDING_TIMEOUT_MINUTES` | Minutes after which a PENDING SmsLog entry is treated as orphaned and retried (default `10`) (RISK-03) |
 | `NODE_ENV` | `production` |
 | `PORT` | API listen port (default 4000) |
 | `LOG_LEVEL` | Pino log level (default `info`) |
+
+### Database Backup and Recovery (GAP-05)
+- Automated daily PostgreSQL backups with at minimum 7-day retention are required in production.
+- Point-in-time recovery (PITR) capability should be verified before go-live.
+- Using a managed PostgreSQL service (e.g., AWS RDS, Google Cloud SQL, Supabase) is the recommended path as these services provide automated backups and PITR by default. Running PostgreSQL in a Docker container in production without a backup strategy is not acceptable for a system handling patient appointment data.
 
 ### CI/CD
 - Recommended pipeline: lint → Jest unit tests → Jest integration tests (against test database) → Docker image build → push to registry → deploy.
@@ -441,6 +474,7 @@ docker-compose.yml
 ### Horizontal Scaling
 - The API process is stateless with respect to business data (all state in PostgreSQL). It can be scaled horizontally behind a load balancer.
 - **Session store caveat:** The default `express-session` in-memory store is not shared across instances. For multi-instance deployments, replace it with a Redis-backed session store (e.g., `connect-redis`). This is the only stateful component in the API tier.
+- **SMS retry job caveat (GAP-06):** The embedded `node-cron` retry job is not safe in multi-instance deployments. See the constraint note under SMS Failure Resilience below.
 - The frontend is a static build and can be served from a CDN or any static-file host without scaling concerns.
 
 ### Database Connections
@@ -450,21 +484,24 @@ docker-compose.yml
 - `AppointmentService.createAppointment` and `rescheduleAppointment` execute inside a Prisma `$transaction` with `isolationLevel: Serializable`.
 - PostgreSQL's serialisable snapshot isolation detects write-write conflicts and raises a serialisation error (Prisma error code `P2034`), which is caught and translated to `SLOT_UNAVAILABLE`.
 - This provides the atomic slot-claim guarantee required by FR-04 and NFR-06 without requiring explicit `SELECT FOR UPDATE` advisory locks.
+- **Defense-in-depth (GAP-01):** A partial unique index on `(doctorId, appointmentDate, slotTime) WHERE status = 'CONFIRMED'` is added to the Appointment model. This enforces slot uniqueness at the database level independent of application transaction logic, preventing double-booking from bugs that bypass the Serializable transaction (e.g., direct DB writes, migration scripts, future code paths).
 
 ### SMS Failure Resilience (NFR-11)
 - Every SMS attempt creates an `SmsLog` entry before calling Twilio.
 - If Twilio is unreachable or times out (2-second hard timeout in `dispatchSms`), the log entry is marked `FAILED`.
-- The `smsRetryJob` retries up to 3 times (configurable via the `attemptCount < 3` threshold in the cron query), using exponential-backoff-compatible separation from the 5-minute job interval.
-- Failed SMS entries with `status = FAILED` and `attemptCount >= 3` remain in the database and can be surfaced to the receptionist via the `SmsBanner` component in the frontend.
+- The `smsRetryJob` retries up to `SMS_MAX_RETRY_ATTEMPTS - 1` times (default 3 retries; configurable via `SMS_MAX_RETRY_ATTEMPTS` env var, default 4 = 1 initial + 3 retries), satisfying NFR-11's "at least 3 retries" requirement.
+- The retry job also recovers PENDING entries older than `SMS_PENDING_TIMEOUT_MINUTES` (default 10 min) that were orphaned by a process crash.
+- Failed SMS entries with `status = FAILED` and `attemptCount >= SMS_MAX_RETRY_ATTEMPTS` remain in the database and can be surfaced to the receptionist via the `SmsBanner` component in the frontend.
+- **Single-instance constraint (GAP-06):** The embedded `node-cron` retry job is safe only when a single API instance is running. In a multi-instance deployment, two instances would both run the retry job, risking duplicate SMS deliveries to patients. Before enabling horizontal scaling, replace the embedded cron with a distributed-lock-guarded job or a dedicated singleton worker process.
 
 ### Failure Modes and Mitigations
 
 | Failure | Mitigation |
 |---|---|
 | PostgreSQL unavailable | API returns 500; no patient data is lost (writes fail, not silently dropped). Retry at application startup. |
-| Twilio unavailable | Booking proceeds; SmsLog marked FAILED; retry job retries up to 3× over subsequent 5-min windows. Receptionist sees banner. |
+| Twilio unavailable | Booking proceeds; SmsLog marked FAILED; retry job retries up to `SMS_MAX_RETRY_ATTEMPTS - 1` times (default 3×) over subsequent 5-min windows. Receptionist sees banner after all retries exhausted. |
 | Serialisation conflict (double-booking race) | P2034 caught → SLOT_UNAVAILABLE (409). Caller retries with a different slot. |
-| API crash during SMS dispatch | fire-and-forget Promise errors are logged; SmsLog PENDING entries with 0 attempts will be picked up by next retry run. |
+| API crash during SMS dispatch | fire-and-forget Promise errors are logged; SmsLog PENDING entries with 0 attempts are recovered by the retry job once they exceed `SMS_PENDING_TIMEOUT_MINUTES` (default 10 min). |
 | Session store restart (in-memory) | Active sessions invalidated; receptionists must log in again. Mitigated by Redis session store in production. |
 
 ---
@@ -479,7 +516,7 @@ docker-compose.yml
 | FR-04 (Slot rules) | SlotService.generateAllSlots (10:00–18:30, 30-min), Zod weekday/not-past refinements, Serializable TX |
 | FR-05 (Lookup) | `/api/appointments GET` (phone hash lookup), `/api/appointments/:id GET` |
 | FR-06 (Cancellation) | `/api/appointments/:id/cancel PATCH`, AppointmentService.cancelAppointment, NotificationService.sendCancelSms |
-| FR-07 (Rescheduling) | `/api/appointments/:id/reschedule PATCH`, AppointmentService.rescheduleAppointment (Serializable TX, new record + self-FK) |
+| FR-07 (Rescheduling) | `/api/appointments/:id/reschedule PATCH`, AppointmentService.rescheduleAppointment (Serializable TX, new record + self-FK). **Note:** FR-07 text specifies the original record transitions to CANCELLED; the architecture uses RESCHEDULED instead to preserve semantic audit-trail distinction. This is an approved architectural extension — see RISK-01 in design-review.md. |
 | FR-08 (SMS) | NotificationService, SmsTemplate table, smsRetryJob, SmsLog table |
 | NFR-01 (Booking < 3 s) | Serializable TX completes in microseconds at low load; Twilio SMS is fire-and-forget (non-blocking) |
 | NFR-02 (Lookup < 1 s) | `(patientPhoneHash)` and `(doctorId, appointmentDate)` indexes |
@@ -490,7 +527,7 @@ docker-compose.yml
 | NFR-08 (No phone in logs) | Phone values never passed to Pino logger; error shapes contain no patient data |
 | NFR-09 (Data minimisation) | dispatchSms sends only `to` (phone) and `body` (rendered text) to Twilio |
 | NFR-10 (DPDP Act) | See compliance gap note in Section 8; data retention policy required before go-live |
-| NFR-11 (SMS retries ≥ 3) | smsRetryJob: `attemptCount < 3` threshold, runs every 5 minutes |
+| NFR-11 (SMS retries ≥ 3) | smsRetryJob: `attemptCount < SMS_MAX_RETRY_ATTEMPTS` threshold (default 4 = 1 initial + 3 retries), runs every 5 minutes; also recovers PENDING orphans older than `SMS_PENDING_TIMEOUT_MINUTES` |
 | NFR-12 (Config without redeploy) | SmsTemplate DB table (editable via Prisma Studio or SQL), Department/Doctor DB-driven; env vars for all secrets |
 | NFR-13 (Stack) | React/Tailwind, Node.js/Express, PostgreSQL/Prisma, Twilio, Jest — all present |
 

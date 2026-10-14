@@ -1,6 +1,6 @@
 ---
 name: pr-creator
-description: SDLC Step 8 — Ensures all docs and code are committed, pushes the branch, then creates or updates the GitHub PR with a complete description (summary, changes, test evidence, limitations, reviewer checklist). Uses GitHub MCP if available, then gh CLI, then curl against the GitHub REST API (GITHUB_PERSONAL_ACCESS_TOKEN), then falls back to manual instructions.
+description: SDLC Step 8 — Ensures all docs and code are committed, pushes the branch, then creates or updates the GitHub PR with a complete description (summary, changes, test evidence, limitations, reviewer checklist). Uses gh CLI first, then GitHub MCP if gh is unavailable, then curl against the GitHub REST API (GITHUB_PERSONAL_ACCESS_TOKEN), then falls back to manual instructions.
 tools: [Read, Write, Bash, Glob, TodoWrite, mcp__github__create_pull_request, mcp__github__update_pull_request, mcp__github__list_pull_requests, mcp__github__search_pull_requests, mcp__github__get_me]
 hooks:
   PreToolUse:
@@ -64,17 +64,17 @@ git push -u origin HEAD
 
 ### 5. Check for an existing PR
 
-Try GitHub MCP tools first (available when the GitHub MCP server is connected in VS Code):
-- Use `list_pull_requests` with `head: <branch>` to check if a PR already exists.
-- If a PR exists, use `update_pull_request` with the PR number.
-- If no PR exists, use `create_pull_request`.
-
-If GitHub MCP tools are not available, attempt `gh` CLI:
+Try `gh` CLI first:
 ```bash
 gh pr list --head $(git branch --show-current) --json number,url 2>&1
 ```
 
-If `gh` is not available, use `curl` against the GitHub REST API directly.
+If `gh` is not available (command not found or auth error), fall back to GitHub MCP tools (available when the GitHub MCP server is connected in VS Code):
+- Use `list_pull_requests` with `head: <branch>` to check if a PR already exists.
+- If a PR exists, use `update_pull_request` with the PR number.
+- If no PR exists, use `create_pull_request`.
+
+If neither `gh` nor GitHub MCP tools are available, use `curl` against the GitHub REST API directly.
 First check for an existing PR:
 ```bash
 curl -s -H "Authorization: token $GITHUB_PERSONAL_ACCESS_TOKEN" \

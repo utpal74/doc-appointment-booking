@@ -1,18 +1,18 @@
 # Doctor Appointment Booking — Architecture
 
-**Version:** 1.1
+**Version:** 1.0
 **Date:** 2026-10-14
-**Status:** Approved (post-design-review)
+**Status:** Draft
 
 ---
 
 ## 1. Architecture Overview
 
-The system is a **modular monolith** composed of two independently deployable tiers: a React single-page application (SPA) served as a static build and a Node.js/Express REST API backed by a PostgreSQL database. Both tiers run as Docker containers orchestrated by Docker Compose for local development and are intended for deployment to a container hosting environment in production. A Twilio cloud SMS gateway handles outbound patient notifications as an external service dependency.
+The system follows a **two-tier monolithic architecture**: a React single-page application (SPA) served by nginx handles all user interaction, and a single Node.js/Express process provides the REST API and all backend business logic. PostgreSQL, accessed exclusively through Prisma ORM, is the sole persistence store. This straightforward topology is appropriate for a single-clinic, single-branch deployment operated by at most 10 concurrent receptionists (NFR-04); there is no need for microservices decomposition, a message bus, or a separate worker process.
 
-The backend follows a layered architecture: Express routes handle HTTP concerns and input validation (via Zod schemas), service modules contain all domain and database logic, and Prisma ORM provides type-safe, migration-tracked access to PostgreSQL. This separation keeps route handlers thin, makes domain operations independently testable, and prevents internal fields from leaking into API responses. A single Express process also hosts a background scheduler (`node-cron`) that retries failed SMS deliveries every five minutes, avoiding the operational overhead of a separate worker process at this team size and load profile.
+The nginx container serves pre-built static React assets and reverse-proxies all `/api` and `/health` requests to the Express process. Because the SPA and the API share the same origin from the browser's perspective, session cookies are delivered without cross-origin complications and the `sameSite: strict` cookie policy is fully effective. The Express server handles authentication, input validation, domain logic (slot management, appointment lifecycle), phone-number encryption, and SMS dispatch in one cohesive unit.
 
-A modular monolith was chosen over microservices because the load profile (500 appointments/day, 10 concurrent receptionists) does not justify distributed-systems complexity, and the team implied by the requirements is small. The entire appointment-booking domain is cohesive enough to live in one deployable unit. If load grows significantly, the stateless API tier can be horizontally scaled behind a load balancer without architectural changes, and the SMS retry logic can be extracted to a dedicated worker by promoting the existing `smsRetryJob` module to its own process.
+SMS notifications are delivered to Twilio from within the Express request path using a fire-and-forget strategy with a 2.5-second race timeout to avoid blocking the receptionist's response. A `node-cron` job embedded in the same server process retries FAILED and orphaned PENDING SMS log entries every five minutes, satisfying the minimum three-retry requirement (NFR-12 / FR-19) without requiring a separate worker service.
 
 ---
 
@@ -20,26 +20,26 @@ A modular monolith was chosen over microservices because the load profile (500 a
 
 | Layer | Technology | Version | Rationale |
 |---|---|---|---|
-| Frontend framework | React | 18.3.x | Required by NFR-13; industry-standard declarative UI with strong ecosystem |
-| Frontend build | Vite | 5.4.x | Fast HMR, ESM-native, minimal configuration for React+Tailwind |
-| Frontend styling | Tailwind CSS | 3.4.x | Required by NFR-13; utility-first CSS, no build-time CSS-in-JS overhead |
-| Frontend routing | React Router DOM | 6.28.x | Declarative SPA routing, protected-route pattern already in place |
-| Frontend HTTP client | Axios | 1.7.x | Promise-based, interceptors for credential forwarding and error normalisation |
-| Backend runtime | Node.js | 18 LTS+ | Non-blocking I/O suits concurrent booking requests; LTS support window |
-| Backend framework | Express | 4.21.x | Required by NFR-13; minimal, well-understood, large middleware ecosystem |
-| Input validation | Zod | 3.23.x | Schema-first validation with TypeScript-style inference; used throughout routes |
-| ORM | Prisma | 5.22.x | Required by NFR-13; type-safe query builder, migration history, connection pooling |
-| Database | PostgreSQL | 16 | Required by NFR-13; ACID transactions, serialisable isolation for slot locking |
-| Password hashing | bcrypt | 5.1.x | Adaptive cost factor; industry standard for credential hashing |
-| Session management | express-session | 1.18.x | Server-side session with httpOnly, Secure, SameSite=Strict cookie |
-| Rate limiting | express-rate-limit | 7.4.x | Brute-force protection on login endpoint and global API throttle |
-| SMS provider | Twilio SDK | 5.3.x | Required by NFR-13; reliable SMS delivery to Indian (+91) numbers |
-| SMS retry scheduler | node-cron | 3.0.x | Lightweight cron embedded in the API process; avoids separate worker |
-| Structured logging | Pino / pino-http | 9.x / 10.x | JSON logs, low overhead, request-level correlation |
-| Test framework | Jest + Supertest | 29.7.x / 7.x | Required by NFR-13; unit and HTTP integration tests in the same runner |
-| Containerisation | Docker / Docker Compose | 27.x / 2.x | Reproducible local environments, production-ready images |
-| Phone encryption | Node.js `crypto` (AES-256-GCM) | built-in | NFR-07; authenticated encryption; no third-party dependency needed |
-| Phone lookup hash | Node.js `crypto` (HMAC-SHA-256) | built-in | A-08; deterministic equality-hash for phone-based search without decrypting all rows |
+| Frontend framework | React | 18.3 | Mandated by NFR-13; component model maps cleanly to booking workflow forms |
+| Frontend styling | Tailwind CSS | 3.4 | Mandated by NFR-13; utility-first approach keeps styling co-located with components |
+| Frontend build tool | Vite | 5.4 | Fast HMR in development; produces optimised static bundle for nginx |
+| Frontend routing | React Router | 6.28 | Declarative client-side routing with protected-route pattern |
+| HTTP client | Axios | 1.7 | Thin wrapper around Fetch with interceptors for uniform error normalisation |
+| Frontend server | nginx | alpine | Serves static SPA assets; reverse-proxies /api to Express (no CORS headers needed) |
+| Backend runtime | Node.js | 20 LTS | Mandated by NFR-13; non-blocking I/O suits concurrent receptionist sessions |
+| Backend framework | Express | 4.21 | Mandated by NFR-13; lightweight, well-understood, sufficient for this scale |
+| Input validation | Zod | 3.23 | Schema-first validation co-located with routes; typed, composable, descriptive error messages |
+| Session management | express-session | 1.18 | Cookie-based server-side sessions with rolling expiry; no JWT complexity required |
+| Password hashing | bcrypt | 5.1 | Industry-standard work-factor hashing for receptionist credential at rest |
+| Rate limiting | express-rate-limit | 7.4 | Brute-force protection on login and global API abuse prevention |
+| Structured logging | Pino / pino-http | 9.5 / 10.3 | High-performance JSON logging with custom serialisers that redact phone numbers (NFR-07) |
+| ORM | Prisma | 5.22 | Mandated by NFR-13; type-safe queries, migration management, schema-as-code |
+| Database | PostgreSQL | 16 | Mandated by NFR-13; ACID transactions enforce double-booking prevention (FR-09, A-12) |
+| SMS provider | Twilio SDK | 5.3 | Mandated by NFR-13; widely supported in India; wraps REST API with retry-friendly status codes |
+| Background scheduler | node-cron | 3.0 | Lightweight cron embedded in the server process for SMS retry job (FR-19) |
+| Test runner | Jest | 29.7 | Mandated by NFR-13; covers unit and integration suites under `backend/__tests__/` |
+| HTTP test helper | supertest | 7.0 | Integration-level route testing against the Express app without starting a real port |
+| Containerisation | Docker / Docker Compose | 3.9 | Reproducible multi-service local environment; same images promoted to production |
 
 ---
 
@@ -47,62 +47,64 @@ A modular monolith was chosen over microservices because the load profile (500 a
 
 ```
   Browser (Receptionist)
-  ┌────────────────────────────────────────────────────┐
-  │  React SPA (Vite build, served as static files)    │
-  │                                                    │
-  │  LoginPage  BookingPage  AppointmentsPage          │
-  │      │            │            │                   │
-  │      └────────────┴────────────┘                   │
-  │                   │  axios (withCredentials)        │
-  │                   │  baseURL = /api                 │
-  └───────────────────┼────────────────────────────────┘
-                      │ HTTPS (REST JSON)
-  ┌───────────────────▼────────────────────────────────┐
-  │  Express API  (Node.js, port 4000)                 │
-  │                                                    │
-  │  ┌──────────────────────────────────────────────┐  │
-  │  │  Middleware                                  │  │
-  │  │  cors · express-session · pino-http          │  │
-  │  │  express-rate-limit · authenticate           │  │
-  │  └──────────────────────────────────────────────┘  │
-  │                                                    │
-  │  ┌──────────┐ ┌──────────┐ ┌─────────────────┐    │
-  │  │  /health │ │/api/auth │ │/api/departments  │    │
-  │  └──────────┘ └──────────┘ └─────────────────┘    │
-  │                                                    │
-  │  ┌────────────────┐ ┌───────────┐ ┌────────────┐   │
-  │  │ /api/doctors   │ │/api/slots │ │/api/appts  │   │
-  │  └────────────────┘ └───────────┘ └────────────┘   │
-  │         │                │               │         │
-  │  ┌──────▼────────────────▼───────────────▼──────┐  │
-  │  │  Service Layer                               │  │
-  │  │  DoctorService · SlotService                 │  │
-  │  │  AppointmentService · NotificationService    │  │
-  │  └──────────────────────────┬───────────────────┘  │
-  │                             │                      │
-  │  ┌──────────────────────────▼───────────────────┐  │
-  │  │  Helpers                                     │  │
-  │  │  crypto (AES-256-GCM / HMAC-SHA-256)         │  │
-  │  │  smsFormat · sanitize · errors · logger      │  │
-  │  └──────────────────────────┬───────────────────┘  │
-  │                             │                      │
-  │  ┌──────────────────────────▼───────────────────┐  │
-  │  │  Prisma Client (lib/prisma.js)               │  │
-  │  └──────────────────────────┬───────────────────┘  │
-  │                             │                      │
-  │  ┌──────────────────────────▼───────────────────┐  │
-  │  │  SMS Retry Job (node-cron, every 5 minutes)  │  │
-  │  │  smsRetryJob → dispatchSms → Twilio SDK      │  │
-  │  └──────────────────────────┬───────────────────┘  │
-  └───────────────────────────  │  ─────────────────────┘
-                                │
-         ┌──────────────────────┼────────────────────┐
-         │                      │                    │
-  ┌──────▼───────┐    ┌─────────▼─────┐   ┌─────────▼──────┐
-  │  PostgreSQL  │    │  Twilio API   │   │  Environment   │
-  │  (port 5432) │    │  (HTTPS/REST) │   │  Config (.env) │
-  │  Prisma ORM  │    │  +91 SMS      │   │  Keys/Secrets  │
-  └──────────────┘    └───────────────┘   └────────────────┘
+         |
+         | HTTPS / HTTP
+         v
+  +------------------+
+  |  nginx (port 3000)|
+  |  (frontend container)|
+  |  - serves /         |  React SPA (static bundle)
+  |  - proxy /api  ─────────────────────────────+
+  |  - proxy /health ───────────────────────────+
+  +------------------+                          |
+                                                | HTTP (internal Docker network)
+                                                v
+                             +----------------------------------+
+                             |   Express API  (port 4000)       |
+                             |   (api container)                |
+                             |                                  |
+                             |  Middleware stack:               |
+                             |   cors / express-session         |
+                             |   pino-http / rate-limit         |
+                             |   authenticate (session guard)   |
+                             |   validate (Zod schemas)         |
+                             |                                  |
+                             |  Routes:                         |
+                             |   /health                        |
+                             |   /api/auth                      |
+                             |   /api/departments               |
+                             |   /api/doctors                   |
+                             |   /api/slots                     |
+                             |   /api/appointments              |
+                             |                                  |
+                             |  Services:                       |
+                             |   AppointmentService             |
+                             |   SlotService                    |
+                             |   DoctorService                  |
+                             |   NotificationService            |
+                             |                                  |
+                             |  Helpers:                        |
+                             |   crypto (AES-256-GCM / HMAC)   |
+                             |   sanitize / logger              |
+                             |   errors / smsFormat             |
+                             |                                  |
+                             |  Background:                     |
+                             |   smsRetryJob (node-cron 5 min) |
+                             +--+---------------------------+---+
+                                |                           |
+              Prisma ORM        |                           |  Twilio SDK
+                                v                           v
+                    +-----------+--------+     +------------+----------+
+                    |  PostgreSQL 16     |     |  Twilio REST API      |
+                    |  (db container)    |     |  (external / HTTPS)   |
+                    |                   |     |                       |
+                    |  Tables:          |     |  Delivers SMS to      |
+                    |   Department      |     |  patient mobile       |
+                    |   Doctor          |     |  numbers (+91xxxxxxxxxx)|
+                    |   Appointment     |     +-----------------------+
+                    |   SmsLog          |
+                    |   SmsTemplate     |
+                    +-------------------+
 ```
 
 ---
@@ -110,189 +112,118 @@ A modular monolith was chosen over microservices because the load profile (500 a
 ## 4. Component Responsibilities
 
 ### React SPA (Frontend)
-- **Responsibility:** Provides the receptionist-facing browser UI for login, appointment booking, lookup, cancellation, and rescheduling. Renders SMS failure banners when an SmsLog entry is FAILED.
-- **Technology:** React 18, Vite, Tailwind CSS, React Router DOM, Axios
-- **Exposes:** No server-side surface; built to static HTML/JS/CSS assets
-- **Depends on:** Express REST API (all `/api/*` endpoints via `src/api/client.js`)
-- **Pages:** `LoginPage`, `BookingPage`, `AppointmentsPage`
-- **Components:** `BookingForm`, `AppointmentList`, `CancelReschedule`, `SmsBanner`, `ProtectedRoute`
+- **Responsibility:** Provides the receptionist-facing browser UI for login, appointment booking, lookup, cancellation, rescheduling, and failed-SMS visibility. Manages client-side routing and authentication context.
+- **Technology:** React 18, Tailwind CSS, React Router 6, Axios, Vite (build), nginx (runtime server)
+- **Exposes:** Browser-rendered pages at `/`, `/login`, `/appointments`
+- **Depends on:** Express API via `/api/*` proxy through nginx; `AuthContext` for session state; shared Axios client (`frontend/src/api/client.js`) for normalised error handling
 
-### Express API (Backend)
-- **Responsibility:** Validates and authenticates all requests, delegates to services, returns explicitly shaped JSON responses. Never returns raw database records or sensitive fields.
-- **Technology:** Node.js 18+, Express 4, express-session, express-rate-limit, Zod, Pino
-- **Exposes:** REST API on port 4000; `/health` (public), `/api/auth` (public), all other `/api/*` (session-authenticated)
-- **Depends on:** Service layer, Helpers, Prisma Client, Environment configuration
+### nginx (Frontend Container)
+- **Responsibility:** Serves pre-built React static assets for all non-API routes (SPA fallback via `try_files`); reverse-proxies `/api` and `/health` paths to the Express API container on the internal Docker network.
+- **Technology:** nginx alpine
+- **Exposes:** Port 3000 (external), unified origin for browser (eliminates cross-origin cookie issues)
+- **Depends on:** Express API container (`api:4000`) for proxy targets; React build output in `/usr/share/nginx/html`
 
-### Authentication Route (`/api/auth`)
-- **Responsibility:** Issues and destroys server-side sessions. Verifies credentials against bcrypt hash stored in environment variable. Enforces per-IP rate limit (10 attempts / 15 min).
-- **Technology:** express-session, bcrypt, express-rate-limit
-- **Exposes:** `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`
-- **Depends on:** `RECEPTIONIST_USERNAME`, `RECEPTIONIST_PASSWORD_HASH` environment variables
-
-### Departments / Doctors Routes
-- **Responsibility:** Expose read-only lists of departments and doctors for UI dropdowns. Configuration is database-driven; no code change is needed to add/rename/remove a department or doctor.
-- **Technology:** Express Router, DoctorService, Prisma
-- **Exposes:** `GET /api/departments`, `GET /api/doctors?departmentId=<uuid>`
-- **Depends on:** DoctorService, Prisma (Department, Doctor tables)
-
-### Slots Route (`/api/slots`)
-- **Responsibility:** Returns available (unbooked, CONFIRMED) slot times for a given doctor and date. Validates that the date is a weekday (Mon–Sat) and is not in the past.
-- **Technology:** Express Router, SlotService, Prisma
-- **Exposes:** `GET /api/slots?doctorId=<uuid>&date=<YYYY-MM-DD>`
-- **Depends on:** SlotService, Prisma (Appointment table)
-
-### Appointments Route (`/api/appointments`)
-- **Responsibility:** Handles booking, lookup by ID, lookup by phone, cancellation, and rescheduling. Triggers SMS after each state-changing operation. Returns public appointment shapes; never returns raw ciphertext.
-- **Technology:** Express Router, Zod schemas, AppointmentService, NotificationService
-- **Exposes:** `POST /`, `GET /`, `GET /:id`, `PATCH /:id/cancel`, `PATCH /:id/reschedule`
-- **Depends on:** AppointmentService, NotificationService, `decryptPhone` (for public phone display is not done — phone is never returned in responses)
+### Express API Server
+- **Responsibility:** Handles all HTTP concerns — request parsing, CORS, rate limiting, session management, input validation, routing to services, and response shaping. Boots the SMS retry cron job on startup.
+- **Technology:** Node.js 20, Express 4, express-session, express-rate-limit, pino-http, Zod, dotenv
+- **Exposes:** REST API on port 4000; `/health` (public); `/api/auth`, `/api/departments`, `/api/doctors`, `/api/slots`, `/api/appointments` (session-guarded except `/api/auth/login` and `/api/auth/me`)
+- **Depends on:** AppointmentService, SlotService, DoctorService, NotificationService, Prisma client, crypto helpers
 
 ### AppointmentService
-- **Responsibility:** Core booking domain logic: create appointment, cancel, reschedule, find by ID or phone. Uses Serializable transactions to prevent concurrent double-booking (NFR-06). Encrypts phone numbers before persistence and hashes them for lookup (NFR-07, A-08).
-- **Technology:** Prisma `$transaction` with `Serializable` isolation, `encryptPhone`, `hashPhone`
+- **Responsibility:** Implements the full appointment lifecycle: create (with serialisable transaction to prevent double-booking), find by ID, find by phone hash, cancel (status transition), and reschedule (atomic old-slot free + new-slot reserve with `previousAppointmentId` link).
+- **Technology:** Node.js module, Prisma client, crypto helpers
 - **Exposes:** `createAppointment`, `findById`, `findByPhone`, `findByIdOrPhone`, `cancelAppointment`, `rescheduleAppointment`
-- **Depends on:** Prisma Client, crypto helpers, SlotService, errors helper
+- **Depends on:** SlotService (slot validation), Prisma (database), crypto (encryptPhone, hashPhone), errors helper
 
 ### SlotService
-- **Responsibility:** Generates the canonical 18-slot schedule (10:00–18:30, 30-min intervals), queries booked slots for a given doctor and date, returns available slots, validates slot strings.
-- **Technology:** Pure functions + Prisma query
+- **Responsibility:** Generates the full list of valid 30-minute slots (10:00–18:30), queries confirmed bookings for a given doctor and date to return available slots, and validates that a requested slot is within the allowed range.
+- **Technology:** Node.js module, Prisma client
 - **Exposes:** `generateAllSlots`, `getAvailableSlots`, `assignRandomSlot`, `validateSlot`
-- **Depends on:** Prisma Client (Appointment table)
+- **Depends on:** Prisma (confirmed appointment lookup)
 
 ### DoctorService
-- **Responsibility:** Lists departments with their doctor rosters, lists doctors optionally filtered by department, fetches a single doctor by ID.
-- **Technology:** Prisma queries
-- **Exposes:** `listDepartments`, `listDoctors`, `getDoctorById`
-- **Depends on:** Prisma Client (Department, Doctor tables)
+- **Responsibility:** Retrieves active departments and filters doctors by department for the booking form drop-downs.
+- **Technology:** Node.js module, Prisma client
+- **Exposes:** Department list endpoint support via `departments` route; doctor list endpoint support via `doctors` route
+- **Depends on:** Prisma (Department, Doctor tables)
 
 ### NotificationService
-- **Responsibility:** Creates an SmsLog entry, resolves the SMS template from database (cached 5 minutes), interpolates template variables, decrypts the patient phone number, calls Twilio SDK. Uses a fire-and-forget pattern so the booking response is not blocked by SMS round-trip (NFR-11). Sends only phone number and rendered message to Twilio (NFR-09).
-- **Technology:** Twilio Node.js SDK, Prisma, `decryptPhone`, `interpolate`/`formatDate`/`formatTime` helpers
+- **Responsibility:** Builds SMS message body by interpolating the appropriate `SmsTemplate` from the database (cached in-memory for 5 minutes), creates a `SmsLog` record, decrypts the patient phone number, and dispatches the SMS to Twilio with a 2-second provider timeout. Returns status via a 2.5-second race (SENT / PENDING_RETRY / FAILED / DISABLED) so the request path is not blocked.
+- **Technology:** Node.js module, Twilio SDK, Prisma, crypto (decryptPhone), smsFormat helpers
 - **Exposes:** `sendBookingSms`, `sendCancelSms`, `sendRescheduleSms`, `dispatchSms`, `getTemplates`
-- **Depends on:** Prisma Client (SmsLog, SmsTemplate tables), crypto helpers, Twilio SDK, environment variables
+- **Depends on:** Twilio REST API, Prisma (SmsLog writes, SmsTemplate reads), crypto
 
-### SMS Retry Job (`smsRetryJob`)
-- **Responsibility:** Runs every 5 minutes via `node-cron`. Queries up to 20 SmsLog entries that need retry: (a) `status = FAILED` and `attemptCount < SMS_MAX_RETRY_ATTEMPTS` (default 4), or (b) `status = PENDING` and `createdAt < NOW() - SMS_PENDING_TIMEOUT_MINUTES` (default 10 min — recovers entries orphaned by a process crash before `dispatchSms` could update the log). Retries each via `dispatchSms`. Increments `attemptCount` on each attempt; marks `SENT` or `FAILED` accordingly. With `SMS_MAX_RETRY_ATTEMPTS = 4`, the initial dispatch (attemptCount 0→1) plus up to 3 retries (attemptCount 1→2, 2→3, 3→4) satisfies the "at least 3 retries" mandate of NFR-11.
-- **Technology:** node-cron, Prisma, NotificationService.dispatchSms
-- **Exposes:** `startRetryJob` (called at server startup)
-- **Depends on:** Prisma Client, NotificationService, crypto helpers, `SMS_MAX_RETRY_ATTEMPTS` and `SMS_PENDING_TIMEOUT_MINUTES` environment variables
+### SMS Retry Job (smsRetryJob)
+- **Responsibility:** Runs every 5 minutes via node-cron. Queries `SmsLog` for entries with status FAILED and `attemptCount < SMS_MAX_RETRY_ATTEMPTS` (default 4), and for PENDING entries older than `SMS_PENDING_TIMEOUT_MINUTES` (default 10) to recover orphans. Retries up to 20 entries per cycle. Satisfies FR-19 and NFR-12.
+- **Technology:** node-cron, Node.js module, Prisma, NotificationService (dispatchSms), crypto
+- **Exposes:** `startRetryJob` (called once on server boot), `retryFailedSms` (exported for unit testing)
+- **Depends on:** Prisma (SmsLog reads/writes), NotificationService (dispatchSms), crypto (decryptPhone)
 
-### Crypto Helper (`helpers/crypto.js`)
-- **Responsibility:** AES-256-GCM encryption and decryption of phone numbers; HMAC-SHA-256 hashing for phone lookup. Keys loaded from environment variables at call time — never from source code.
+### Crypto Helper
+- **Responsibility:** Encrypts patient phone numbers using AES-256-GCM (random IV per encryption, with auth tag) before database persistence; decrypts when needed for SMS dispatch. Generates HMAC-SHA256 hash of plain phone for indexed lookups without decryption overhead. Keys sourced exclusively from environment variables.
 - **Technology:** Node.js built-in `crypto` module
 - **Exposes:** `encryptPhone`, `decryptPhone`, `hashPhone`
-- **Depends on:** `PHONE_ENCRYPTION_KEY`, `PHONE_HMAC_SECRET` environment variables
+- **Depends on:** `PHONE_ENCRYPTION_KEY` and `PHONE_HMAC_SECRET` environment variables
 
-### Prisma ORM (`lib/prisma.js`)
-- **Responsibility:** Singleton Prisma Client instance. Provides typed access to all database models and supports transactions.
-- **Technology:** `@prisma/client` 5.22, PostgreSQL 16
-- **Exposes:** Prisma Client instance
-- **Depends on:** `DATABASE_URL` environment variable
+### Sanitize / Logger Helper
+- **Responsibility:** Masks any field whose key contains "phone" or "mobile" in structured log output. Redacts `?phone=` query parameter values in request URL logs. Pino logger applies these serialisers to every HTTP request log entry, satisfying NFR-07.
+- **Technology:** Node.js module, Pino
+- **Exposes:** `sanitize`, `maskPhone`, `redactUrlPhone` (sanitize.js); structured Pino logger instance (logger.js)
+- **Depends on:** Pino, pino-http
 
 ### PostgreSQL Database
-- **Responsibility:** Durable storage for Departments, Doctors, Appointments, SmsLogs, and SmsTemplates. Enforces data integrity via unique constraints and foreign keys. Serialisable isolation prevents double-booking at the database level.
-- **Technology:** PostgreSQL 16-alpine (Docker image in development)
-- **Exposes:** TCP connection on port 5432
-- **Depends on:** Persistent volume (`pg_data`)
+- **Responsibility:** Durable persistence for all entities. Enforces the partial unique index `UX_appt_slot (doctorId, appointmentDate, slotTime) WHERE status = 'CONFIRMED'` as the database-level double-booking guard. Provides ACID guarantees for serialisable transactions.
+- **Technology:** PostgreSQL 16, managed via Prisma migrations
+- **Exposes:** TCP port 5432 (internal Docker network only)
+- **Depends on:** Persistent Docker volume (`pg_data`) for data durability
 
 ---
 
 ## 5. Key Data Flows
 
-### 5.1 Receptionist Login (FR-01)
-```
-Receptionist → POST /api/auth/login { username, password }
-  → loginLimiter (10 req/15 min)
-  → validate(LoginSchema)
-  → bcrypt.compare(password, RECEPTIONIST_PASSWORD_HASH)
-  → req.session.authenticated = true (express-session, httpOnly cookie)
-  → 200 { message: "Login successful" }
-```
+### 5.1 Receptionist Login
+1. Receptionist submits username + password in the React LoginPage.
+2. Axios POST `/api/auth/login` is rate-limited (10 attempts / 15 min) and validated by Zod `LoginSchema`.
+3. Auth route compares username against `RECEPTIONIST_USERNAME` env var and bcrypt-compares password against `RECEPTIONIST_PASSWORD_HASH` env var.
+4. On success, `req.session.authenticated = true` is persisted in the session store; `Set-Cookie` header returns `connect.sid` (httpOnly, sameSite strict, secure in production).
+5. React `AuthContext` receives `{ message: 'Login successful' }` and redirects to the booking page.
 
-### 5.2 Book an Appointment (FR-03, FR-04, FR-08)
-```
-Receptionist → POST /api/appointments { patientName, patientPhone, doctorId,
-                                         appointmentDate, slotTime }
-  → authenticate middleware (session check)
-  → validate(BookAppointmentSchema) — phone regex, weekday, not-past
-  → AppointmentService.createAppointment
-      → SlotService.validateSlot(slotTime)
-      → prisma.$transaction(Serializable)
-          → findFirst { doctorId, date, slotTime, CONFIRMED } — conflict check
-          → appointment.create { patientPhone: encryptPhone(phone),
-                                 patientPhoneHash: hashPhone(phone), ... }
-      → (on P2034 serialisation failure) → throw SLOT_UNAVAILABLE
-  → NotificationService.sendBookingSms(appointment) [fire-and-forget]
-      → getTemplates() — SmsTemplate table (5-min cache)
-      → interpolate(template, vars)
-      → prisma.smsLog.create { PENDING }
-      → dispatchSms(decryptPhone(ciphertext), body, logId)
-          → Twilio.messages.create { to: "+91{phone}", body }
-          → smsLog.update { SENT / FAILED, attemptCount++ }
-  → 201 { appointmentId, patientName, doctor, department, date, time, status, smsStatus }
-```
+### 5.2 Book an Appointment
+1. Receptionist selects department (from `/api/departments`), doctor (from `/api/doctors?departmentId=`), and available slot (from `/api/slots?doctorId=&date=`), then enters patient name and 10-digit mobile number.
+2. React BookingForm sends POST `/api/appointments` with session cookie attached.
+3. Express validates the body with Zod `BookAppointmentSchema` (phone regex `^[6-9]\d{9}$`, date not past, date not Sunday, slot format HH:MM).
+4. `AppointmentService.createAppointment` opens a Serializable transaction: checks for an existing CONFIRMED booking on the same `(doctorId, appointmentDate, slotTime)` tuple; if none found, creates the appointment row with `encryptPhone(patientPhone)` and `hashPhone(patientPhone)`; PostgreSQL's partial unique index also rejects concurrent duplicates (P2034 serialisation failure mapped to SLOT_UNAVAILABLE 409).
+5. `NotificationService.sendBookingSms` creates a PENDING `SmsLog` entry, retrieves the BOOKING template from the DB (or 5-minute cache), interpolates variables, decrypts the phone, and calls Twilio within a 2-second timeout. A 2.5-second race returns optimistic status to the route.
+6. Route responds 201 with `toPublic(appointment)` plus `smsStatus` field. Patient mobile number is never included in the response.
 
-### 5.3 Lookup by Phone (FR-05, A-08)
-```
-Receptionist → GET /api/appointments?phone=9876543210[&includeHistory=true]
-  → authenticate middleware
-  → AppointmentService.findByPhone(phone, { includeHistory })
-      → hashPhone("9876543210")  — HMAC-SHA-256
-      → if includeHistory=false (default):
-            prisma.appointment.findMany { patientPhoneHash: hash, status: CONFIRMED }
-        if includeHistory=true:
-            prisma.appointment.findMany { patientPhoneHash: hash }  — all statuses
-  → appointments.map(toPublic)  — phone ciphertext never returned
-  → 200 [ { appointmentId, patientName, doctor, status, ... }, ... ]
-```
+### 5.3 Lookup Appointment by Phone Number
+1. Receptionist enters the patient's 10-digit mobile in the AppointmentsPage and submits.
+2. React sends GET `/api/appointments?phone=<number>` with session cookie.
+3. `AppointmentService.findByPhone` computes `hashPhone(phone)` and queries `Appointment` by `patientPhoneHash` index (`IX_appt_phone_hash`). No decryption is performed.
+4. Results are mapped through `toPublic()` (excludes `patientPhone`, `patientPhoneHash`, raw DB fields) and returned in reverse-chronological order.
+5. Phone number in the query URL is redacted by `redactUrlPhone` in the Pino request serialiser before any log is written.
 
-> **Note (GAP-02 resolution):** The default (`includeHistory=false`) returns only CONFIRMED appointments as a UX optimisation for the most common receptionist workflow. To satisfy the full scope of FR-05 — "all appointments associated with a patient's mobile number" including CANCELLED and RESCHEDULED records — callers must pass `includeHistory=true`. The frontend AppointmentsPage must expose this option so the complete requirement is accessible to the receptionist.
+### 5.4 Cancel an Appointment
+1. Receptionist enters appointment ID and clicks Cancel.
+2. React sends PATCH `/api/appointments/:id/cancel` with session cookie.
+3. `AppointmentService.cancelAppointment` fetches the appointment by ID; rejects with 409 if already CANCELLED or RESCHEDULED.
+4. Updates `status = CANCELLED`; the `UX_appt_slot` partial unique index (filtered to CONFIRMED) immediately frees the slot for re-booking.
+5. `NotificationService.sendCancelSms` fires with the CANCELLATION template.
+6. Route responds 200 with updated public record and `smsStatus`.
 
-### 5.4 Cancel an Appointment (FR-06, FR-08)
-```
-Receptionist → PATCH /api/appointments/:id/cancel
-  → authenticate middleware
-  → AppointmentService.cancelAppointment(id)
-      → findById(id) — throws NOT_FOUND or ALREADY_CANCELLED
-      → appointment.update { status: CANCELLED }
-  → NotificationService.sendCancelSms(appointment) [fire-and-forget]
-  → 200 { ...toPublic(appointment), smsStatus }
-```
+### 5.5 Reschedule an Appointment
+1. Receptionist selects a new date/slot and submits.
+2. React sends PATCH `/api/appointments/:id/reschedule` with `{ appointmentDate, slotTime }`.
+3. Zod `RescheduleSchema` validates (not past, not Sunday, HH:MM format).
+4. `AppointmentService.rescheduleAppointment` opens a Serializable transaction: checks for CONFIRMED conflict on the new slot; marks the old appointment `RESCHEDULED`; creates a new CONFIRMED appointment with `previousAppointmentId` pointing to the old record.
+5. `NotificationService.sendRescheduleSms` fires with the RESCHEDULING template.
+6. Route responds 201 with the new public appointment record and `smsStatus`.
 
-### 5.5 Reschedule an Appointment (FR-07, FR-08)
-```
-Receptionist → PATCH /api/appointments/:id/reschedule { appointmentDate, slotTime }
-  → authenticate middleware
-  → validate(RescheduleSchema)
-  → AppointmentService.rescheduleAppointment(id, { date, slotTime })
-      → findById(id) — load existing appointment
-      → prisma.$transaction(Serializable)
-          → findFirst conflict check on new slot
-          → appointment.update { id: existing.id, status: RESCHEDULED }
-          → appointment.create { ...existing data, new date/slot,
-                                 previousAppointmentId: id, status: CONFIRMED }
-      → (on P2034) → throw SLOT_UNAVAILABLE
-  → NotificationService.sendRescheduleSms(newAppointment) [fire-and-forget]
-  → 201 { ...toPublic(newAppointment), smsStatus }
-```
-
-### 5.6 SMS Retry (NFR-11, FR-08)
-```
-node-cron (every 5 min) → smsRetryJob.retryFailedSms()
-  → prisma.smsLog.findMany (limit 20) where:
-      (status: FAILED AND attemptCount < SMS_MAX_RETRY_ATTEMPTS [default 4])
-      OR
-      (status: PENDING AND createdAt < NOW() - SMS_PENDING_TIMEOUT_MINUTES [default 10])
-  → for each eligible log:
-      → getTemplates() → interpolate(template, vars)
-      → decryptPhone(appt.patientPhone)
-      → dispatchSms(phone, body, logId)
-          → Twilio SDK → smsLog.update { SENT/FAILED, attemptCount++ }
-```
-
-> **Retry arithmetic (RISK-02 resolution):** `dispatchSms` starts `attemptCount` at 0 and increments it on every call. After the initial failure `attemptCount = 1`. With `SMS_MAX_RETRY_ATTEMPTS = 4`, the job retries at `attemptCount` = 1, 2, and 3 — three retries — satisfying NFR-11's "at least 3 retries" requirement.
-
-> **Orphan recovery (RISK-03 resolution):** PENDING entries older than `SMS_PENDING_TIMEOUT_MINUTES` represent logs where the process crashed between SmsLog creation and `dispatchSms` completion. Including them ensures no SMS is silently lost after a crash.
+### 5.6 SMS Retry Cycle
+1. `node-cron` triggers `retryFailedSms` every 5 minutes.
+2. Prisma queries `SmsLog` for FAILED entries where `attemptCount < SMS_MAX_RETRY_ATTEMPTS` (default 4), and PENDING entries older than `SMS_PENDING_TIMEOUT_MINUTES` (default 10 minutes). Returns up to 20 entries.
+3. For each entry, the matching `SmsTemplate` is fetched, the message body is interpolated, `decryptPhone` is called, and `dispatchSms` is invoked.
+4. `dispatchSms` increments `attemptCount` on each call; updates `status = SENT` on success or keeps `FAILED`. After `SMS_MAX_RETRY_ATTEMPTS` total attempts the entry stays FAILED and is no longer retried, becoming visible to the receptionist via the `smsStatus` fields in appointment responses (FR-20).
 
 ---
 
@@ -300,252 +231,154 @@ node-cron (every 5 min) → smsRetryJob.retryFailedSms()
 
 | Entity | Key Fields | Notes |
 |---|---|---|
-| **Department** | `id` (UUID PK), `name` (unique string) | Seeded at startup; DB-driven so no code change needed to add/rename (FR-02, NFR-12) |
-| **Doctor** | `id` (UUID PK), `name`, `departmentId` (FK → Department) | Indexed on `departmentId`; seeded at startup (FR-02, NFR-12) |
-| **Appointment** | `id` (UUID PK), `patientName`, `patientPhone` (AES-256-GCM ciphertext), `patientPhoneHash` (HMAC-SHA-256), `doctorId` (FK → Doctor), `appointmentDate` (Date), `slotTime` (HH:MM, 5-char), `status` (CONFIRMED / CANCELLED / RESCHEDULED†), `previousAppointmentId` (self-FK, nullable), `createdAt`, `updatedAt` | Phone stored encrypted; hash enables O(1) lookup (A-08); self-FK tracks reschedule chain (A-10); indexes: `(patientPhoneHash)`, `(doctorId, appointmentDate)`; **partial unique index on `(doctorId, appointmentDate, slotTime) WHERE status = 'CONFIRMED'`** — defense-in-depth DB-level guarantee against double-booking independent of application transaction logic (GAP-01, NFR-06). †RESCHEDULED is an architectural extension: when an appointment is superseded by a reschedule the original record transitions to RESCHEDULED rather than CANCELLED (as FR-07 text states) to preserve a semantic distinction in the audit trail — see RISK-01 in the design review; product-owner acceptance required. |
-| **SmsLog** | `id` (UUID PK), `appointmentId` (FK → Appointment), `messageType` (BOOKING/CANCELLATION/RESCHEDULING), `status` (PENDING/SENT/FAILED), `attemptCount` (int), `twilioMessageSid` (nullable), `createdAt`, `updatedAt` | Index on `(status, attemptCount)` for retry queries; persists failure state visible to receptionist (NFR-11) |
-| **SmsTemplate** | `id` (UUID PK), `messageType` (unique: BOOKING/CANCELLATION/RESCHEDULING), `templateBody` (string with `{patientName}` etc. placeholders), `updatedAt` | DB-driven template storage; editable without redeployment (FR-08, NFR-12); 5-minute in-memory cache in NotificationService |
-
-### Slot Concept (Not a Table)
-Slots are not persisted as rows. A slot is defined by `(doctorId, appointmentDate, slotTime)`. The set of all possible slots is generated in-process by `SlotService.generateAllSlots()` (18 slots: 10:00–18:30 in 30-min steps). Availability is computed by querying CONFIRMED appointments and subtracting the booked set. The CONFIRMED-appointment uniqueness guarantee is enforced at the transaction level (Serialisable isolation + conflict check), not by a dedicated slots table.
+| Department | `id` (UUID PK), `name` (unique) | Seeded via `prisma db seed`; updated via data migration or seed re-run (no code change needed, FR-03) |
+| Doctor | `id` (UUID PK), `name`, `departmentId` (FK → Department) | Index on `departmentId`; seeded with initial 6 doctors |
+| Appointment | `id` (UUID PK), `patientName`, `patientPhone` (AES-256-GCM ciphertext), `patientPhoneHash` (HMAC-SHA256), `doctorId` (FK → Doctor), `appointmentDate` (Date), `slotTime` (HH:MM), `status` (CONFIRMED / CANCELLED / RESCHEDULED), `previousAppointmentId` (self-ref FK, nullable), `createdAt`, `updatedAt` | Partial unique index `UX_appt_slot (doctorId, appointmentDate, slotTime) WHERE status = CONFIRMED` enforces no double-booking; `IX_appt_phone_hash` enables phone lookup without decryption; `IX_appt_doctor_date` enables slot availability queries |
+| SmsLog | `id` (UUID PK), `appointmentId` (FK → Appointment), `messageType` (BOOKING / CANCELLATION / RESCHEDULING), `status` (PENDING / SENT / FAILED), `attemptCount`, `twilioMessageSid` (nullable), `createdAt`, `updatedAt` | Index `IX_sms_retry (status, attemptCount)` used by retry job; one row created per booking event |
+| SmsTemplate | `id` (UUID PK), `messageType` (unique), `templateBody` (named placeholders `{patientName}`, `{doctorName}`, `{department}`, `{date}`, `{time}`, `{appointmentId}`) | Seeded via `prisma db seed`; editable in database with no code change or restart (FR-18); 5-minute in-memory cache in NotificationService |
 
 ---
 
 ## 7. API Design
 
-All `/api/*` routes except `/api/auth/login` and `/api/auth/me` require an authenticated session cookie (`connect.sid`). Responses always conform to one of two shapes:
-- **Success:** direct JSON object or array
-- **Error:** `{ "error": { "code": string, "message": string, "field": string | null } }`
-
-Phone numbers are never returned in any API response.
+All protected routes require a valid `connect.sid` session cookie. Unauthenticated requests receive `401 UNAUTHORIZED`. All error responses follow the shape `{ error: { code, message, field } }`.
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| GET | `/health` | None | Liveness check; returns `{ status: "ok" }` |
-| POST | `/api/auth/login` | None | Authenticate receptionist; sets session cookie. Rate-limited 10/15 min. Body: `{ username, password }` |
-| POST | `/api/auth/logout` | Session | Destroys session, clears cookie |
-| GET | `/api/auth/me` | None | Returns `{ authenticated: bool }` |
-| GET | `/api/departments` | Session | List all departments with their doctor rosters |
-| GET | `/api/doctors` | Session | List doctors; optional `?departmentId=<uuid>` filter |
-| GET | `/api/slots` | Session | Available slots for a doctor on a date. Query: `doctorId`, `date` (YYYY-MM-DD). Returns `{ date, doctorId, availableSlots: string[] }` |
-| POST | `/api/appointments` | Session | Book appointment. Body: `{ patientName, patientPhone, doctorId, appointmentDate, slotTime }`. Returns `201` with appointment details + `smsStatus` |
-| GET | `/api/appointments` | Session | Lookup by phone. Query: `phone` (10-digit, required), optional `includeHistory=true` (default false). Without `includeHistory`, returns only CONFIRMED appointments; with `includeHistory=true` returns all statuses (CONFIRMED, CANCELLED, RESCHEDULED). The `includeHistory` option must be surfaced in the UI to fully satisfy FR-05. Returns array of appointment objects |
-| GET | `/api/appointments/:id` | Session | Lookup by appointment UUID. Returns single appointment object |
-| PATCH | `/api/appointments/:id/cancel` | Session | Cancel a CONFIRMED appointment. Returns updated appointment + `smsStatus` |
-| PATCH | `/api/appointments/:id/reschedule` | Session | Reschedule to new date/slot. Body: `{ appointmentDate, slotTime }`. Returns `201` new appointment + `smsStatus` |
+| GET | `/health` | None | Returns `{ status: "ok" }` for liveness checks |
+| POST | `/api/auth/login` | None (rate-limited: 10/15 min) | Authenticates receptionist; sets session cookie on success |
+| POST | `/api/auth/logout` | Required | Destroys session and clears session cookie |
+| GET | `/api/auth/me` | None | Returns `{ authenticated: true/false }` for SPA boot check |
+| GET | `/api/departments` | Required | Returns list of all departments `[{ id, name }]` |
+| GET | `/api/doctors?departmentId=` | Required | Returns doctors in a department `[{ id, name, departmentId }]` |
+| GET | `/api/slots?doctorId=&date=` | Required | Returns available HH:MM slot strings for a doctor on a date |
+| POST | `/api/appointments` | Required | Books an appointment; body: `{ patientName, patientPhone, doctorId, appointmentDate, slotTime }` |
+| GET | `/api/appointments?phone=` | Required | Returns appointments for a phone number (lookup by HMAC hash) |
+| GET | `/api/appointments/:id` | Required | Returns a single appointment by UUID |
+| PATCH | `/api/appointments/:id/cancel` | Required | Cancels a CONFIRMED appointment |
+| PATCH | `/api/appointments/:id/reschedule` | Required | Reschedules a CONFIRMED appointment; body: `{ appointmentDate, slotTime }` |
 
-### Public Appointment Response Shape
-```json
-{
-  "appointmentId": "uuid",
-  "patientName": "string",
-  "doctorId": "uuid",
-  "doctor": "string",
-  "department": "string",
-  "appointmentDate": "ISO date",
-  "slotTime": "HH:MM",
-  "status": "CONFIRMED | CANCELLED | RESCHEDULED",
-  "createdAt": "ISO datetime",
-  "previousAppointmentId": "uuid | null",
-  "smsStatus": "SENT | FAILED | PENDING_RETRY | DISABLED"
-}
-```
-
-### Key Validation Rules (Zod)
-- `patientPhone`: matches `/^[6-9]\d{9}$/` (10-digit Indian mobile)
-- `appointmentDate`: must not be in the past, must not be a Sunday (UTC)
-- `slotTime`: must be in the canonical slot list (10:00–18:30)
-- `doctorId`: must be a valid UUID v4
+**Public appointment response shape** (from `toPublic()`): `{ appointmentId, patientName, doctorId, doctor, department, appointmentDate, slotTime, status, createdAt, previousAppointmentId }`. The `patientPhone` and `patientPhoneHash` fields are never serialised into responses (NFR-11).
 
 ---
 
 ## 8. Security Design
 
-### Authentication
-- Receptionist credentials (username + bcrypt hash) stored in environment variables (`RECEPTIONIST_USERNAME`, `RECEPTIONIST_PASSWORD_HASH`).
-- Session established via `express-session` on successful login. Session stored server-side (in-process memory for development; should be replaced with Redis-backed session store in production for multi-instance deployments).
-- Session cookie flags: `httpOnly: true`, `secure: true` (production), `sameSite: 'strict'`, `maxAge: SESSION_INACTIVITY_TIMEOUT` (default 8 hours), **`rolling: true`**.
-- `rolling: true` resets the cookie `maxAge` on every authenticated request so the session expires only after a period of inactivity equal to `SESSION_INACTIVITY_TIMEOUT` — satisfying FR-01's "configurable period of inactivity" requirement. (RISK-05 fix.)
-- Login rate-limited to 10 attempts per 15 minutes per IP (express-rate-limit).
-- Global API rate limit: 500 requests per 15 minutes.
-
-### Authorisation
-- All booking, lookup, cancellation, and rescheduling endpoints require an authenticated session (`authenticate` middleware). No role hierarchy in v1 — any authenticated session represents a valid receptionist.
-
-### Phone Number Encryption at Rest (NFR-07)
-- Algorithm: AES-256-GCM (authenticated encryption). IV is 12 random bytes per encryption call. The ciphertext stored in the database is `hex(iv):hex(authTag):hex(ciphertext)`.
-- Key stored in `PHONE_ENCRYPTION_KEY` (64-character hex = 32 bytes). Never in source code.
-- HMAC-SHA-256 with a separate secret (`PHONE_HMAC_SECRET`) produces a deterministic lookup hash stored in `patientPhoneHash`, enabling equality-search without decrypting every row (A-08).
-- The two secrets (`PHONE_ENCRYPTION_KEY`, `PHONE_HMAC_SECRET`) must be rotated together only through an explicit migration process that re-encrypts all rows; this is outside v1 scope.
-
-### Secrets Management
-- All secrets (encryption keys, HMAC secret, Twilio credentials, session secret, password hash) are loaded from environment variables at runtime via `dotenv`.
-- `.env` is git-ignored. `.env.example` shows required variable names with placeholder values.
-- Encryption keys are never written to logs, error responses, or API payloads.
-
-### Input Validation
-- All mutation endpoints validate request bodies using Zod schemas before reaching the service layer.
-- Phone number format is validated at the route boundary (Zod regex). Invalid formats produce a 422 with field-level error details.
-- SQL injection is prevented structurally: all database access goes through Prisma's parameterised queries.
-
-### Encryption in Transit
-- Production deployments must terminate TLS at the load balancer or reverse proxy (HTTPS). The Express server itself listens on plain HTTP inside the container network.
-- Twilio communication uses HTTPS (Twilio SDK default).
-
-### Logging and Data Minimisation (NFR-08, NFR-09)
-- Pino logger is used throughout. Patient phone numbers (plaintext or ciphertext) are never passed to logger calls.
-- The `sanitize` helper recursively masks values in objects whose key contains "phone" or "mobile" — applied to parsed query objects before logging.
-- **URL-level phone redaction (RISK-04 fix):** The Pino request serializer logs `req.url` as a raw string. For `GET /api/appointments?phone=…` requests, the `sanitize` helper does not cover the `url` string field (the key "url" does not match "phone"). A `redactUrlPhone(url)` helper must be applied in the request serializer to replace the value of any `phone=` query segment in the URL string with `phone=REDACTED` before the URL string reaches the log sink. This ensures NFR-08 is satisfied both in the parsed query object and in the URL string.
-- API error responses never include phone numbers (error shapes return `code`, `message`, `field` only).
-- Only the rendered SMS body and the patient phone number are transmitted to Twilio; no other patient or appointment fields are included (NFR-09).
-
-### DPDP Act Compliance Gap (NFR-10, A-07) — Expanded per GAP-03
-
-The following obligations under India's Digital Personal Data Protection Act 2023 are open items. Each must be resolved before production go-live; none should be designed away during v1 implementation.
-
-| # | Obligation | Status | Owner |
-|---|---|---|---|
-| C-01 | **Storage limitation** — no data-retention window enforced; appointment records retained indefinitely | Open — retention and purge policy TBD | Legal / BA |
-| C-02 | **Individual rights** — data principals (patients) have the right to access, correct, and request erasure of their personal data; no mechanism exists yet | Deferred post-v1 | Product / Legal |
-| C-03 | **Data breach notification** — data fiduciary must notify the Data Protection Board and affected individuals on breach; no breach-response procedure defined | Deferred post-v1 | Security / Legal |
-| C-04 | **Purpose limitation** — patient data collected for appointment booking must not be used for other purposes; currently unaudited | Deferred post-v1 | Legal |
-| C-05 | **Grievance redressal** — a mechanism for individuals to raise data-handling complaints must be available | Deferred post-v1 | Product / Legal |
-
-> **Implementation note:** Do not hard-delete appointment or SmsLog records in v1. Soft deletion or status-based archival preserves the ability to implement C-02 (right of access) and future audit requirements.
+- **Authentication:** Session-based via `express-session`. Credentials validated by bcrypt comparison against the `RECEPTIONIST_PASSWORD_HASH` environment variable. Session cookie is `httpOnly`, `sameSite: strict`, and `secure` in production. Rolling expiry resets on every authenticated request; configurable via `SESSION_INACTIVITY_TIMEOUT` (default 8 hours).
+- **Authorisation:** All `/api/*` routes except `/api/auth/login` and `/api/auth/me` are guarded by the `authenticate` middleware, which rejects requests without an `authenticated: true` session flag with `401 UNAUTHORIZED`. There is a single receptionist role; no per-resource ACL is required.
+- **Brute-force protection:** Login endpoint is rate-limited to 10 attempts per 15-minute window via `express-rate-limit`. A global limiter of 500 requests per 15 minutes applies to all routes.
+- **Secrets management:** All credentials and keys (`SESSION_SECRET`, `RECEPTIONIST_PASSWORD_HASH`, `PHONE_ENCRYPTION_KEY`, `PHONE_HMAC_SECRET`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `DATABASE_URL`) are loaded exclusively from environment variables. They are never present in source code, migration SQL, test fixtures, or seed files. `.env.example` documents the required variables without real values (NFR-10).
+- **Phone encryption at rest:** `encryptPhone` uses AES-256-GCM with a random 12-byte IV per call, storing `iv:authTag:ciphertext` as a hex-colon string. The auth tag ensures tamper detection on decryption. The key is a 32-byte (64 hex character) value from `PHONE_ENCRYPTION_KEY` (NFR-06, A-05).
+- **Phone lookup without decryption:** `hashPhone` generates an HMAC-SHA256 digest using `PHONE_HMAC_SECRET`. The hash is stored alongside the ciphertext and used as the sole lookup index, so plaintext phone numbers are never needed for read operations other than SMS dispatch (NFR-06).
+- **Input validation:** All API inputs are validated at the route boundary by Zod schemas before any service layer is invoked. Phone numbers are validated against `^[6-9]\d{9}$` (A-04). Appointment dates are validated as non-past and non-Sunday. Slot times are validated against the complete set of valid HH:MM values.
+- **Log redaction:** The Pino `req` serialiser pipes request objects through `sanitize()`, which masks fields whose keys contain "phone" or "mobile". The `redactUrlPhone` helper additionally redacts `?phone=` values from logged URLs. No patient data appears in logs, error messages, or Pino output (NFR-07).
+- **Response minimisation:** All appointment route handlers call `toPublic()` to shape responses. Internal fields (`patientPhone`, `patientPhoneHash`) and full Prisma record objects are never returned to the client (NFR-11).
+- **Encryption in transit:** In production, the nginx container is expected to terminate TLS (HTTPS) at the ingress, with all browser traffic over HTTPS. Internal Docker network communication between nginx and Express is HTTP (within the private network). Twilio API calls use HTTPS enforced by the Twilio SDK.
+- **DPDPA compliance posture:** Phone numbers are stored only in encrypted form; lookup occurs via hash; only the decrypted phone number is transmitted to Twilio (NFR-08, NFR-09). Data retention policy is an open question (A-08) and must be resolved before production launch.
 
 ---
 
 ## 9. Deployment Architecture
 
-### Environments
+**Environments:**
 
 | Environment | Description |
 |---|---|
-| **Development** | Docker Compose: `db` (postgres:16-alpine), `api` (Node.js), `frontend` (Vite dev or static). All on localhost. |
-| **Production** | Container hosting (e.g., a single VM or PaaS with Docker support). PostgreSQL managed instance recommended (avoid running stateful DB in a container in production). |
+| Development | `docker-compose up` starts `db` (PostgreSQL), `api` (Express with volume mount for hot-reload via `node --watch`), and `frontend` (nginx serving the React build). `.env` loaded from project root. |
+| Production | Same three containers promoted from Docker images. Session store should be migrated from in-memory to a persistent store (e.g., `connect-pg-simple`) before scaling beyond a single API instance. TLS terminated at a load-balancer or reverse proxy in front of nginx. |
 
-### Container Layout
-```
-docker-compose.yml
-  ├── db        postgres:16-alpine  port 5432  volume: pg_data
-  ├── api       ./backend/Dockerfile   port 4000  env_file: .env
-  └── frontend  ./frontend/Dockerfile  port 3000
-```
+**Containerisation:**
 
-### Build and Run
-1. `prisma migrate deploy` runs on API container startup (or as an init container in production) to apply any pending migrations.
-2. `prisma db seed` populates departments, doctors, and SMS templates on first run.
-3. The SMS retry job (`node-cron`) starts automatically inside the API process on boot.
+| Container | Base Image | Build Notes |
+|---|---|---|
+| `db` | `postgres:16-alpine` | Official image with named volume `pg_data` for persistence; healthcheck gates API startup |
+| `api` | `node:20-alpine` | Runs `prisma migrate deploy && prisma db seed && node src/server.js` on container start |
+| `frontend` | `node:20-alpine` (builder) → `nginx:alpine` | Multi-stage build: Vite produces `/dist`; nginx serves static files and proxies `/api` to `api:4000` |
 
-### Environment Variables Required in Production
+**CI/CD (recommended, not yet implemented):**
+- Run `npm test` (Jest) in the `api` build step; fail the build on test failure.
+- Build Docker images and push to a container registry on merge to `main`.
+- Deploy to production by pulling the new images and running `docker-compose up -d` (or equivalent orchestration).
 
-| Variable | Purpose |
-|---|---|
-| `DATABASE_URL` | PostgreSQL connection string |
-| `SESSION_SECRET` | express-session signing key (≥ 32 random bytes) |
-| `SESSION_INACTIVITY_TIMEOUT` | Session inactivity window in milliseconds (default `28800000` = 8 hours); used as `maxAge` with `rolling: true` (RISK-05) |
-| `RECEPTIONIST_USERNAME` | Login username |
-| `RECEPTIONIST_PASSWORD_HASH` | bcrypt hash of receptionist password |
-| `PHONE_ENCRYPTION_KEY` | 64-char hex AES-256 key |
-| `PHONE_HMAC_SECRET` | HMAC-SHA-256 key for phone lookup hash |
-| `TWILIO_ACCOUNT_SID` | Twilio account identifier |
-| `TWILIO_AUTH_TOKEN` | Twilio auth token |
-| `TWILIO_PHONE_NUMBER` | Source phone number for SMS |
-| `ALLOWED_ORIGIN` | CORS-allowed frontend origin |
-| `SMS_MAX_RETRY_ATTEMPTS` | Maximum total SMS dispatch attempts (default `4` = 1 initial + 3 retries; satisfies NFR-11) (RISK-02) |
-| `SMS_PENDING_TIMEOUT_MINUTES` | Minutes after which a PENDING SmsLog entry is treated as orphaned and retried (default `10`) (RISK-03) |
-| `NODE_ENV` | `production` |
-| `PORT` | API listen port (default 4000) |
-| `LOG_LEVEL` | Pino log level (default `info`) |
-
-### Database Backup and Recovery (GAP-05)
-- Automated daily PostgreSQL backups with at minimum 7-day retention are required in production.
-- Point-in-time recovery (PITR) capability should be verified before go-live.
-- Using a managed PostgreSQL service (e.g., AWS RDS, Google Cloud SQL, Supabase) is the recommended path as these services provide automated backups and PITR by default. Running PostgreSQL in a Docker container in production without a backup strategy is not acceptable for a system handling patient appointment data.
-
-### CI/CD
-- Recommended pipeline: lint → Jest unit tests → Jest integration tests (against test database) → Docker image build → push to registry → deploy.
-- The `jest.config.js` separates unit (`*.unit.test.js`) and integration (`*.integration.test.js`) test suites for targeted CI stages.
+**Database migrations:**
+- Managed by Prisma migrations under `backend/prisma/migrations/`.
+- `prisma migrate deploy` is executed automatically on container start.
+- Schema changes require a new migration file; existing applied migrations are never edited.
 
 ---
 
-## 10. Scalability & Resilience
+## 10. Scalability and Resilience
 
-### Horizontal Scaling
-- The API process is stateless with respect to business data (all state in PostgreSQL). It can be scaled horizontally behind a load balancer.
-- **Session store caveat:** The default `express-session` in-memory store is not shared across instances. For multi-instance deployments, replace it with a Redis-backed session store (e.g., `connect-redis`). This is the only stateful component in the API tier.
-- **SMS retry job caveat (GAP-06):** The embedded `node-cron` retry job is not safe in multi-instance deployments. See the constraint note under SMS Failure Resilience below.
-- The frontend is a static build and can be served from a CDN or any static-file host without scaling concerns.
+- **Horizontal scaling approach:** The current in-process session store (`express-session` default) is not shared across multiple API instances. To scale horizontally, replace the session store with a persistent, shared adapter (e.g., `connect-pg-simple` backed by PostgreSQL or a Redis adapter). The PostgreSQL database and the SMS retry logic (which queries the shared `SmsLog` table) are naturally compatible with multiple API instances once sessions are externalised. The nginx container can be load-balanced, or replaced with an upstream load balancer. For the single-clinic, 10-receptionist scale defined in NFR-04, a single API instance is sufficient.
+- **Concurrency and double-booking prevention:** The `AppointmentService` uses `Prisma.TransactionIsolationLevel.Serializable` for create and reschedule operations. The PostgreSQL partial unique index `UX_appt_slot` provides a database-level backstop. Prisma error code P2034 (serialisation failure) is caught and remapped to a user-facing 409 SLOT_UNAVAILABLE error (FR-09, A-12).
+- **SMS resilience:** NotificationService fires SMS dispatch as a background promise with a 2.5-second race timeout, so provider latency does not block the receptionist's response. FAILED and orphaned PENDING entries are retried every 5 minutes by the embedded cron job for up to `SMS_MAX_RETRY_ATTEMPTS` total attempts (default 4: 1 initial + 3 retries), meeting NFR-12. If Twilio credentials are absent (development), dispatch is skipped with a log warning and status DISABLED; the `SmsLog` row is written so the retry job does not spin needlessly.
+- **Failure modes and mitigations:**
 
-### Database Connections
-- Prisma manages a connection pool. For high concurrency, set `connection_limit` in the `DATABASE_URL` parameter to avoid exhausting PostgreSQL's connection limit.
-
-### Concurrency and Double-Booking Prevention (NFR-06)
-- `AppointmentService.createAppointment` and `rescheduleAppointment` execute inside a Prisma `$transaction` with `isolationLevel: Serializable`.
-- PostgreSQL's serialisable snapshot isolation detects write-write conflicts and raises a serialisation error (Prisma error code `P2034`), which is caught and translated to `SLOT_UNAVAILABLE`.
-- This provides the atomic slot-claim guarantee required by FR-04 and NFR-06 without requiring explicit `SELECT FOR UPDATE` advisory locks.
-- **Defense-in-depth (GAP-01):** A partial unique index on `(doctorId, appointmentDate, slotTime) WHERE status = 'CONFIRMED'` is added to the Appointment model. This enforces slot uniqueness at the database level independent of application transaction logic, preventing double-booking from bugs that bypass the Serializable transaction (e.g., direct DB writes, migration scripts, future code paths).
-
-### SMS Failure Resilience (NFR-11)
-- Every SMS attempt creates an `SmsLog` entry before calling Twilio.
-- If Twilio is unreachable or times out (2-second hard timeout in `dispatchSms`), the log entry is marked `FAILED`.
-- The `smsRetryJob` retries up to `SMS_MAX_RETRY_ATTEMPTS - 1` times (default 3 retries; configurable via `SMS_MAX_RETRY_ATTEMPTS` env var, default 4 = 1 initial + 3 retries), satisfying NFR-11's "at least 3 retries" requirement.
-- The retry job also recovers PENDING entries older than `SMS_PENDING_TIMEOUT_MINUTES` (default 10 min) that were orphaned by a process crash.
-- Failed SMS entries with `status = FAILED` and `attemptCount >= SMS_MAX_RETRY_ATTEMPTS` remain in the database and can be surfaced to the receptionist via the `SmsBanner` component in the frontend.
-- **Single-instance constraint (GAP-06):** The embedded `node-cron` retry job is safe only when a single API instance is running. In a multi-instance deployment, two instances would both run the retry job, risking duplicate SMS deliveries to patients. Before enabling horizontal scaling, replace the embedded cron with a distributed-lock-guarded job or a dedicated singleton worker process.
-
-### Failure Modes and Mitigations
-
-| Failure | Mitigation |
-|---|---|
-| PostgreSQL unavailable | API returns 500; no patient data is lost (writes fail, not silently dropped). Retry at application startup. |
-| Twilio unavailable | Booking proceeds; SmsLog marked FAILED; retry job retries up to `SMS_MAX_RETRY_ATTEMPTS - 1` times (default 3×) over subsequent 5-min windows. Receptionist sees banner after all retries exhausted. |
-| Serialisation conflict (double-booking race) | P2034 caught → SLOT_UNAVAILABLE (409). Caller retries with a different slot. |
-| API crash during SMS dispatch | fire-and-forget Promise errors are logged; SmsLog PENDING entries with 0 attempts are recovered by the retry job once they exceed `SMS_PENDING_TIMEOUT_MINUTES` (default 10 min). |
-| Session store restart (in-memory) | Active sessions invalidated; receptionists must log in again. Mitigated by Redis session store in production. |
+| Failure Mode | Impact | Mitigation |
+|---|---|---|
+| Twilio API unavailable | SMS not delivered | Retry job retries up to 4 total attempts; failed sends visible to receptionist (FR-20) |
+| PostgreSQL unavailable | All API operations fail | Docker healthcheck prevents API container start until DB is healthy; persistent volume preserves data |
+| Express process crash | API unavailable | Container restart policy (`unless-stopped`); stateless design allows clean restart |
+| Concurrent double-booking | Slot conflict | Serializable transaction + partial unique index returns 409 to the losing request |
+| Session store lost (in-memory) | All sessions invalidated | Receptionists must log in again; no data loss; mitigated in production by external session store |
+| SMS_PENDING orphan (server restart mid-dispatch) | SMS log stuck in PENDING | Retry job recovers PENDING entries older than `SMS_PENDING_TIMEOUT_MINUTES` (default 10 min) |
 
 ---
 
 ## 11. Requirements Traceability
 
-| Requirement | Satisfying Component(s) |
-|---|---|
-| FR-01 (Authentication) | `/api/auth` route, express-session, bcrypt, loginLimiter, `authenticate` middleware |
-| FR-02 (Dept/Doctor config) | Department + Doctor Prisma models, DoctorService, seed.js, `/api/departments`, `/api/doctors` |
-| FR-03 (Booking) | `/api/appointments POST`, BookAppointmentSchema, AppointmentService.createAppointment, SlotService |
-| FR-04 (Slot rules) | SlotService.generateAllSlots (10:00–18:30, 30-min), Zod weekday/not-past refinements, Serializable TX |
-| FR-05 (Lookup) | `/api/appointments GET` (phone hash lookup), `/api/appointments/:id GET` |
-| FR-06 (Cancellation) | `/api/appointments/:id/cancel PATCH`, AppointmentService.cancelAppointment, NotificationService.sendCancelSms |
-| FR-07 (Rescheduling) | `/api/appointments/:id/reschedule PATCH`, AppointmentService.rescheduleAppointment (Serializable TX, new record + self-FK). **Note:** FR-07 text specifies the original record transitions to CANCELLED; the architecture uses RESCHEDULED instead to preserve semantic audit-trail distinction. This is an approved architectural extension — see RISK-01 in design-review.md. |
-| FR-08 (SMS) | NotificationService, SmsTemplate table, smsRetryJob, SmsLog table |
-| NFR-01 (Booking < 3 s) | Serializable TX completes in microseconds at low load; Twilio SMS is fire-and-forget (non-blocking) |
-| NFR-02 (Lookup < 1 s) | `(patientPhoneHash)` and `(doctorId, appointmentDate)` indexes |
-| NFR-03 (Usability) | Single-page React UI with guided BookingForm |
-| NFR-04/05 (Scale) | Stateless API + PostgreSQL connection pool; horizontal scaling path via load balancer + Redis sessions |
-| NFR-06 (Concurrency) | Prisma Serializable transactions; P2034 → SLOT_UNAVAILABLE |
-| NFR-07 (Encryption) | AES-256-GCM in crypto.js; key in env var |
-| NFR-08 (No phone in logs) | Phone values never passed to Pino logger; error shapes contain no patient data |
-| NFR-09 (Data minimisation) | dispatchSms sends only `to` (phone) and `body` (rendered text) to Twilio |
-| NFR-10 (DPDP Act) | See compliance gap note in Section 8; data retention policy required before go-live |
-| NFR-11 (SMS retries ≥ 3) | smsRetryJob: `attemptCount < SMS_MAX_RETRY_ATTEMPTS` threshold (default 4 = 1 initial + 3 retries), runs every 5 minutes; also recovers PENDING orphans older than `SMS_PENDING_TIMEOUT_MINUTES` |
-| NFR-12 (Config without redeploy) | SmsTemplate DB table (editable via Prisma Studio or SQL), Department/Doctor DB-driven; env vars for all secrets |
-| NFR-13 (Stack) | React/Tailwind, Node.js/Express, PostgreSQL/Prisma, Twilio, Jest — all present |
+| Requirement | Component(s) | Notes |
+|---|---|---|
+| FR-01 (Receptionist Login) | Auth route, authenticate middleware, express-session, bcrypt | Session established on successful bcrypt comparison; configurable rolling timeout |
+| FR-02 (Receptionist Logout) | Auth route (`POST /api/auth/logout`) | `req.session.destroy` + cookie clear |
+| FR-03 (Configurable dept/doctor list) | Prisma seed, Department/Doctor tables | Upsert-based seed; data update requires no code change or restart (A-02) |
+| FR-04 (List departments) | Departments route, Prisma | Returns all Department rows |
+| FR-05 (List doctors by department) | Doctors route, Prisma | Filters Doctor by `departmentId` |
+| FR-06 (Patient details) | BookAppointmentSchema (Zod), phone regex | `^[6-9]\d{9}$` enforces Indian 10-digit format (A-04) |
+| FR-07 (Doctor selection) | BookingForm (frontend), Doctors route | `doctorId` required in booking body; random doctor pre-selected by UI |
+| FR-08 (Slot assignment) | SlotService, BookAppointmentSchema | 18 slots/day 10:00–18:30; Sunday rejection in Zod schema; `assignRandomSlot` for UI auto-assign |
+| FR-09 (No double-booking) | AppointmentService (Serializable tx), `UX_appt_slot` unique index | P2034 mapped to 409 SLOT_UNAVAILABLE (A-12) |
+| FR-10 (Confirm booking) | AppointmentService, appointments route | UUID ID assigned by Prisma; status = CONFIRMED; `toPublic()` returns full details |
+| FR-11 (Lookup by ID) | Appointments route `GET /:id`, AppointmentService.findById | 404 if not found |
+| FR-12 (Lookup by phone) | Appointments route `GET /?phone=`, AppointmentService.findByPhone | Hash-based lookup; reverse-chronological order; redacted in logs |
+| FR-13 (Cancel) | Appointments route `PATCH /:id/cancel`, AppointmentService.cancelAppointment | Rejects already-cancelled; frees slot via CONFIRMED partial index |
+| FR-14 (Reschedule) | Appointments route `PATCH /:id/reschedule`, AppointmentService.rescheduleAppointment | Serializable tx; new record with `previousAppointmentId` (A-06) |
+| FR-15 / FR-16 / FR-17 (SMS events) | NotificationService, BOOKING / CANCELLATION / RESCHEDULING templates | Fire-and-forget with 2.5s race timeout |
+| FR-18 (Configurable SMS templates) | SmsTemplate table, Prisma seed, NotificationService cache | DB rows editable without code change; 5-minute in-memory cache (A-03) |
+| FR-19 (SMS retry) | smsRetryJob (node-cron), SmsLog | Every 5 min; up to `SMS_MAX_RETRY_ATTEMPTS` (default 4) total attempts |
+| FR-20 (Failed SMS visibility) | SmsLog status, `smsStatus` in API responses, SmsBanner component | FAILED status surfaced via `smsStatus` field in all appointment mutation responses |
+| NFR-01 (Booking < 3 s) | Serializable tx on indexed columns, Prisma | Single-table write with hash lookup |
+| NFR-02 (Slot lookup < 1 s) | `IX_appt_doctor_date` index, SlotService | Index covers the exact `(doctorId, appointmentDate)` query |
+| NFR-03 (< 2 min booking) | React BookingForm with guided step flow | Dropdowns pre-populated from API; slot list auto-fetched |
+| NFR-04 (10 concurrent receptionists) | express-session, rate-limiter, PostgreSQL connection pool | Session-per-user model; no shared mutable state in request handlers |
+| NFR-05 (500 ops/day) | Standard PostgreSQL write throughput | Well within single-instance capacity |
+| NFR-06 (AES-256 phone at rest) | crypto.js, encryptPhone (AES-256-GCM) | Random IV per encryption; auth tag validates integrity |
+| NFR-07 (No phone in logs) | sanitize.js, redactUrlPhone, Pino serialisers | All HTTP request logs pipe through `sanitize()`; URL `?phone=` is replaced with REDACTED |
+| NFR-08 (Only phone to Twilio) | NotificationService | Only decrypted phone passed to `client.messages.create`; no other patient data transmitted |
+| NFR-09 (DPDPA 2023) | Encryption, hash lookup, minimal API responses | Data retention policy open (A-08); must be resolved before production |
+| NFR-10 (Secrets in env only) | .env.example, dotenv, server.js boot guard | No credentials in source, migrations, seed, or test fixtures |
+| NFR-11 (Minimal API responses) | toPublic() mapper in appointments route | patientPhone and patientPhoneHash excluded from all responses |
+| NFR-12 (≥3 retries) | smsRetryJob, SMS_MAX_RETRY_ATTEMPTS=4 | 1 initial attempt + up to 3 retries = 4 total |
+| NFR-13 (Technology stack) | All components | React + Tailwind, Node.js + Express, Prisma, PostgreSQL, Twilio, Jest — all present |
 
 ---
 
-## 12. Assumptions & Constraints
+## 12. Assumptions and Constraints
 
-- **A-01:** Single receptionist credential set in v1 (username + bcrypt hash in env vars). No user management UI. Multi-receptionist support in v1 is modelled by sharing credentials or extending the credential store in a future iteration.
-- **A-02:** All slot times are interpreted in IST (UTC+5:30). The backend stores `appointmentDate` as a UTC date and `slotTime` as a plain `HH:MM` string. Time-zone display conversion is a frontend concern.
-- **A-03:** "Configurable without code change" means updating a database row (SMS templates, department/doctor data) or an environment variable and reloading/restarting the process — no redeployment of application code required.
-- **A-04:** Appointment IDs are UUID v4 generated by Prisma (`@default(uuid())`).
-- **A-05:** When random doctor assignment is needed (FR-03), the frontend first calls `GET /api/slots` for each doctor in the department to find those with free slots, then picks one at random client-side, before posting to `POST /api/appointments`. The backend does not implement server-side random-doctor selection; this is a UI workflow responsibility.
-- **A-06:** SMS retry uses the 5-minute cron interval as the effective backoff unit. Three retries are spread across up to 15 minutes of clock time.
-- **A-07:** Data retention policy is an open item. No purge or anonymisation job exists in v1. This is a DPDP Act compliance gap.
-- **A-08:** Phone lookup uses HMAC-SHA-256 (`patientPhoneHash`) — equality search without decryption.
-- **A-09:** No formal uptime SLA. Business-hours availability is the implicit target.
-- **A-10:** Rescheduling always creates a new appointment record (new UUID) linked via `previousAppointmentId`. The original record transitions to `RESCHEDULED` status.
-- **A-11:** Cancellation immediately frees the slot; no hold or cooldown period.
-- **A-12:** The frontend is a static SPA (Vite build). It communicates exclusively via `/api/*` REST endpoints.
-- **Session store:** The default express-session in-memory store is not suitable for multi-instance production deployments. A Redis session store should be added before horizontal scaling is needed.
-- **SMS templates initial values:** Must be seeded into the `SmsTemplate` table during `prisma db seed`. The seed script is responsible for inserting the three template rows (BOOKING, CANCELLATION, RESCHEDULING).
+| Ref | Item |
+|---|---|
+| A-01 | Receptionist accounts are created outside the application by direct database insert or a future admin panel. No self-registration UI is required for v1. |
+| A-02 | "Configurable without a code change" means values stored in the database (seed) or environment variables, readable at runtime. A data migration or env-var update is acceptable; a redeployment is not required for config-only changes. |
+| A-03 | SMS templates use `{placeholderName}` syntax resolved at send time. Templates are stored in the `SmsTemplate` DB table and seeded via `prisma db seed`. |
+| A-04 | Valid Indian mobile number: matches `^[6-9]\d{9}$`. Numbers outside this pattern are rejected at the route boundary. |
+| A-05 | Phone encryption uses a single symmetric AES-256-GCM key from `PHONE_ENCRYPTION_KEY`. Key rotation is out of scope for v1. |
+| A-06 | Rescheduling creates a new `CONFIRMED` Appointment row; the old row is set to `RESCHEDULED`. `previousAppointmentId` links the chain for audit lookup. |
+| A-07 | Random slot/doctor assignment is uniformly random with no clustering or preference logic. |
+| A-08 | **Open:** Data retention and anonymisation period under DPDPA 2023 is undefined. Must be resolved before production deployment. |
+| A-09 | **Open:** Search by date range or doctor is not in v1 scope; may be needed for daily operations. |
+| A-10 | **Open:** Public-holiday blackout dates beyond Sunday are undefined. Current implementation blocks Sundays only. |
+| A-11 | **Open:** Cancelled slot is available immediately for re-booking (no cooling-off period). Clinic may require a cooling-off policy. |
+| A-12 | Concurrent double-booking prevention relies on both a Serializable PostgreSQL transaction and the partial unique index `UX_appt_slot`. Application-layer checks alone are not relied upon. |
+| C-01 | The session store is in-process memory. This is acceptable for a single API instance (single-clinic, ≤10 concurrent receptionists). Horizontal scaling requires an external session store. |
+| C-02 | The SMS retry cron job runs inside the same process as the API. If the process restarts, orphaned PENDING entries are recovered by the next job cycle (within `SMS_PENDING_TIMEOUT_MINUTES`). |
+| C-03 | nginx TLS termination is expected for production but is not configured in the provided Dockerfiles or nginx.conf. TLS configuration must be added before production deployment. |

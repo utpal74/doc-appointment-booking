@@ -33,11 +33,12 @@ app.use(session({
   secret: sessionSecret || 'dev-secret-not-for-production',
   resave: false,
   saveUninitialized: false,
+  rolling: true,
   cookie: {
     httpOnly: true,
     secure: process.env.NODE_ENV === 'production',
     sameSite: 'strict',
-    maxAge: 8 * 60 * 60 * 1000,
+    maxAge: parseInt(process.env.SESSION_INACTIVITY_TIMEOUT) || 8 * 60 * 60 * 1000,
   },
 }));
 
@@ -53,11 +54,11 @@ app.use(globalLimiter);
 app.use('/health', healthRouter);
 app.use('/api/auth', authRouter);
 
-// Protected routes
+// Protected routes — require a valid session
 app.use('/api/departments', authenticate, departmentsRouter);
-app.use('/api/doctors', authenticate, doctorsRouter);
-app.use('/api/slots', authenticate, slotsRouter);
-app.use('/api/appointments', authenticate, appointmentsRouter);
+app.use('/api/doctors',     authenticate, doctorsRouter);
+app.use('/api/slots',       authenticate, slotsRouter);
+app.use('/api/appointments',authenticate, appointmentsRouter);
 
 // Global error handler — only domain errors (status < 500) expose their message
 app.use((err, req, res, _next) => {

@@ -20,4 +20,9 @@ function sanitize(obj) {
   return result;
 }
 
-module.exports = { sanitize, maskPhone };
+function redactUrlPhone(url) {
+  if (typeof url !== 'string') return url;
+  return url.replace(/((?:^|[?&])phone=)[^&]*/gi, '$1REDACTED');
+}
+
+module.exports = { sanitize, maskPhone, redactUrlPhone };

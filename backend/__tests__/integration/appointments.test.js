@@ -185,6 +185,44 @@ describe('PATCH /api/appointments/:id/reschedule', () => {
   });
 });
 
+// ─── includeHistory toggle (GAP-02 / DD-07) ───────────────────────────────────
+
+describe('GET /api/appointments?includeHistory (GAP-02)', () => {
+  test('default phone lookup returns only CONFIRMED appointments', async () => {
+    await agent.post('/api/appointments').send(makeBooking({ slotTime: '10:00' }));
+    const booked = await agent.post('/api/appointments').send(makeBooking({ slotTime: '10:30' }));
+    await agent.patch(`/api/appointments/${booked.body.appointmentId}/cancel`);
+
+    const res = await agent.get('/api/appointments').query({ phone: '9876543210' });
+    expect(res.status).toBe(200);
+    expect(res.body.every((a) => a.status === 'CONFIRMED')).toBe(true);
+  });
+
+  test('includeHistory=true returns CANCELLED appointments in addition to CONFIRMED', async () => {
+    const booked = await agent.post('/api/appointments').send(makeBooking({ slotTime: '10:00' }));
+    await agent.patch(`/api/appointments/${booked.body.appointmentId}/cancel`);
+
+    const withoutHistory = await agent.get('/api/appointments').query({ phone: '9876543210' });
+    expect(withoutHistory.body).toHaveLength(0);
+
+    const withHistory = await agent.get('/api/appointments').query({ phone: '9876543210', includeHistory: 'true' });
+    expect(withHistory.status).toBe(200);
+    expect(withHistory.body).toHaveLength(1);
+    expect(withHistory.body[0].status).toBe('CANCELLED');
+  });
+
+  test('includeHistory=true returns RESCHEDULED appointments as well', async () => {
+    const booked = await agent.post('/api/appointments').send(makeBooking({ slotTime: '10:00' }));
+    await agent.patch(`/api/appointments/${booked.body.appointmentId}/reschedule`).send({ appointmentDate: DATE_B, slotTime: '15:00' });
+
+    const withHistory = await agent.get('/api/appointments').query({ phone: '9876543210', includeHistory: 'true' });
+    expect(withHistory.status).toBe(200);
+    const statuses = withHistory.body.map((a) => a.status);
+    expect(statuses).toContain('RESCHEDULED');
+    expect(statuses).toContain('CONFIRMED');
+  });
+});
+
 // ─── Concurrency / Double-booking ─────────────────────────────────────────────
 
 describe('Double-booking prevention (CR-03)', () => {

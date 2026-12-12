@@ -103,4 +103,16 @@ describe('Auth — POST /api/auth/login & /api/auth/logout', () => {
       expect(res.body.authenticated).toBe(true);
     });
   });
+
+  describe('rolling session (RISK-05)', () => {
+    test('authenticated request resets the Set-Cookie expiry', async () => {
+      const agent = request.agent(app);
+      await agent.post('/api/auth/login').send({ username: 'receptionist', password: 'admin123' });
+
+      const res = await agent.get('/api/auth/me');
+      expect(res.headers['set-cookie']).toBeDefined();
+      const cookie = res.headers['set-cookie'][0];
+      expect(cookie).toMatch(/Expires=/i);
+    });
+  });
 });

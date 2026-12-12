@@ -1,5 +1,10 @@
 ---
 name: add-department
+context: fork
+argument-hint: Department name and doctor names to add
+allowed-tools:
+- prisma
+- bash
 description: Appointment-booking app only — add a new medical department and its doctors to this repo's Prisma seed, fixtures, and docs without breaking existing data or tests
 ---
 

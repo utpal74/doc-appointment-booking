@@ -75,8 +75,8 @@ WHERE status IN ('PENDING', 'FAILED')
 ORDER BY "createdAt" DESC
 LIMIT 20;
 ```
-The retry job (`backend/src/jobs/smsRetryJob.js`) polls every 60 s and
-retries up to 3 times. If `attemptCount >= 3` the record stays `FAILED`
+The retry job (`backend/src/jobs/smsRetryJob.js`) polls every 5 minutes
+(`*/5 * * * *` cron schedule) and retries up to 3 times. If `attemptCount >= 3` the record stays `FAILED`
 permanently — manual intervention required.
 **Fix for stuck PENDING:** restart the server (job starts on boot).
 **Fix for FAILED after 3 attempts:** resolve the root cause (steps 1–4 above),
